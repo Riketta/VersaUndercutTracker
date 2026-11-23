@@ -79,7 +79,11 @@ describe("domain core", function()
             readCommodityRows = function(self, itemID)
                 return self.rowsByItem and self.rowsByItem[itemID] or {}
             end,
-            refreshItem = function()
+            hasItemResults = function(_, itemKey)
+                return (itemKey and itemKey.itemID) == 10123
+            end,
+            refreshItem = function(_, itemKey)
+                market.refreshed = itemKey and itemKey.itemID
                 return true
             end,
             readItemRows = function(self, itemKey)
@@ -459,16 +463,21 @@ describe("domain core", function()
         assert.is_nil(core:status().notFirst["i:13935:0:0:0"])
     end)
 
-    it("auto degrades to the click rotation when the refresh probe fails", function()
+    it("auto refreshes held item keys and click-seeds cold ones", function()
         core:onAhOpen()
         owned.records = {
             ownedRecord(178228136, 1, 0, { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false }),
         }
         core:onOwnedUpdated()
-        core:beatItems() -- fires the probe, pending
-        assert.equals("pending", core.itemProbe.state)
-        -- no ITEM_SEARCH_RESULTS_UPDATED ever lands: timeout marks failed
-        clock.t = clock.t + 11
+        -- held key (e.g. results cached this session): silent script refresh
+        core:beatItems()
+        assert.equals(10123, market.refreshed)
+        assert.equals("ok", core.itemProbe.state)
+        -- cold key (post-reload cache wipe): one seeding click while the
+        -- Auctions tab is visible
+        market.hasItemResults = function()
+            return false
+        end
         market.supportsItemClick = function()
             return true
         end
@@ -477,9 +486,9 @@ describe("domain core", function()
             self.clicked = itemID
         end
         core:beatItems()
-        assert.equals("failed", core.itemProbe.state)
         assert.equals(10123, market.clicked)
-        -- tab hidden: no clicks, silently passive
+        assert.equals("seed", core.itemProbe.state)
+        -- cold key and tab hidden: nothing fires (passive)
         market.supportsItemClick = function()
             return false
         end

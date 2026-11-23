@@ -13,11 +13,12 @@ local Config = {}
 Config.KINDS = { "undercut", "tied", "sold", "expired", "canceled", "lowqty", "noactive", "recovered" }
 Config.ITEM_CHANNELS = { auto = true, passive = true, click = true, off = true }
 
---- Item competitor-data channel: "auto" = refresh-probe first, degrading to
---- the summary-row click rotation while the Auctions tab is visible (and to
---- passive when it is not) when the gate refuses script refreshes; "passive"
---- = only opportunistic reads while the user browses; "click" = always the
---- click rotation (moves the Auctions tab selection); "off" = unmonitored.
+--- Item competitor-data channel: "auto" = per-key path choice on every beat
+--- (silent script refresh for keys the client already holds; one seeding
+--- summary-row click for cold keys while the Auctions tab is visible;
+--- passive when it is not); "passive" = only opportunistic reads while the
+--- user browses; "click" = always the click rotation (moves the Auctions tab
+--- selection); "off" = unmonitored.
 Config.ITEM_CHANNELS = { auto = true, passive = true, click = true, off = true }
 
 ---@param n number|nil
@@ -100,7 +101,7 @@ function Config.defaults()
         ownedPollSeconds = 3,
         commodityPollSeconds = 2,
         itemChannel = "auto",
-        itemRotationSeconds = 30,
+        itemRotationSeconds = 5,
         lowQuantityPct = 25,
         cooldownSeconds = cooldowns,
         channels = channels,

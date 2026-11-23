@@ -53,6 +53,20 @@ local function shallowCopy(settings)
     return copy
 end
 
+--- Slash-friendly aliases onto real settings fields (the help text
+--- advertises these short names).
+local SET_ALIASES = {
+    owned = "ownedPollSeconds",
+    commodity = "commodityPollSeconds",
+    rotation = "itemRotationSeconds",
+    lowpct = "lowQuantityPct",
+    items = "itemChannel",
+    sound = "soundKit",
+    soundfile = "soundFile",
+    flash = "flashSeconds",
+    toast = "toastSeconds",
+}
+
 --- Applies one top-level setting. Value may be raw (number/string/boolean).
 --- Returns ok plus a readable summary.
 ---@param key string
@@ -60,14 +74,18 @@ end
 ---@return boolean ok
 ---@return string message
 function Console:set(key, value)
+    local realKey = SET_ALIASES[key] or key
+    if self.settings[realKey] == nil then
+        return false, "unknown setting: " .. tostring(key)
+    end
     local candidate = shallowCopy(self.settings)
-    candidate[key] = value
+    candidate[realKey] = value
     local coerced = Config.coerce(candidate)
     for k, v in pairs(coerced) do
         self.settings[k] = v
     end
     self:commit()
-    return true, ("%s = %s"):format(key, tostring(self.settings[key]))
+    return true, ("%s = %s"):format(realKey, tostring(self.settings[realKey]))
 end
 
 --- Sets one per-kind cooldown.

@@ -93,6 +93,19 @@ function Market:refreshItem(itemKey)
     return (pcall(C_AuctionHouse.RefreshItemSearchResults, itemKey))
 end
 
+--- True when the client already holds search results for this key (then
+--- RefreshItemSearchResults answers from script - verified in game for held
+--- keys; unheld keys are silently ignored, e.g. right after a reload).
+---@param itemKey table full wire key
+---@return boolean
+function Market:hasItemResults(itemKey)
+    if not (C_AuctionHouse and C_AuctionHouse.GetNumItemSearchResults) or not Types.isItemKey(itemKey) then
+        return false
+    end
+    local okNum, num = pcall(C_AuctionHouse.GetNumItemSearchResults, itemKey)
+    return okNum and type(num) == "number" and num > 0
+end
+
 --- Read the held item rows (sanitized).
 ---@param itemKey table
 ---@return ItemRow[]

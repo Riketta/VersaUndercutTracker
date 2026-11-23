@@ -39,9 +39,6 @@ Core.__index = Core
 --- Backoff after a throttle drop: skip channel beats for a few seconds.
 local THROTTLE_BACKOFF_SECONDS = 3
 
---- How long the item refresh-probe waits for rows before declaring failure.
-local ITEM_PROBE_TIMEOUT_SECONDS = 10
-
 ---@param deps table {settings, ownedPort, marketPort, notify, clock, itemInfo, persist?}
 ---@return Core
 function Core.new(deps)
@@ -278,7 +275,13 @@ function Core:beatCommodities()
     self.marketPort:queryCommodity(ids[self.commodityCursor])
 end
 
---- Beat: item channel per settings (probe -> refresh, or click rotation).
+--- Beat: item channel per settings. "auto" picks the path PER KEY, every
+--- beat: a key whose results the client already holds refreshes silently
+--- from script (RefreshItemSearchResults answers for held keys - verified
+--- in game); a COLD key (fresh session, post-reload cache wipe) is seeded by
+--- one summary-row click when the Auctions tab is visible. No session-level
+--- probe gate: held-ness is re-evaluated every beat, so a reload or a cache
+--- drop self-heals within one rotation.
 function Core:beatItems()
     if not self.sessionOpen or self.paused then
         return
@@ -293,29 +296,14 @@ function Core:beatItems()
     end
     local now = self.clock:now()
     if channel == "auto" then
-        if self.itemProbe.state == "unknown" then
-            local first = itemKeys[1]
-            self.itemProbe = { state = "pending", at = now, itemID = first.itemID }
-            self.marketPort:refreshItem(first)
-            return
-        elseif self.itemProbe.state == "pending" then
-            if now - self.itemProbe.at <= ITEM_PROBE_TIMEOUT_SECONDS then
-                return
-            end
-            self.itemProbe.state = "failed"
-        end
-        if self.itemProbe.state == "ok" then
-            self.itemCursor = (self.itemCursor % #itemKeys) + 1
-            self.marketPort:refreshItem(itemKeys[self.itemCursor])
-            return
-        end
-        -- Probe failed: script refresh is gate-refused. "auto" degrades to
-        -- the CLICK rotation while the Auctions tab is visible (the proven
-        -- gate-clean item path - the row's own handler runs the query), else
-        -- to passive (opportunistic reads, no UI interference).
-        if self.marketPort.supportsItemClick and self.marketPort:supportsItemClick() then
-            self.itemCursor = (self.itemCursor % #itemKeys) + 1
-            self.marketPort:clickItemScan(itemKeys[self.itemCursor].itemID)
+        self.itemCursor = (self.itemCursor % #itemKeys) + 1
+        local key = itemKeys[self.itemCursor]
+        if self.marketPort.hasItemResults and self.marketPort:hasItemResults(key) then
+            self.itemProbe = { state = "ok", at = now, itemID = key.itemID }
+            self.marketPort:refreshItem(key)
+        elseif self.marketPort.supportsItemClick and self.marketPort:supportsItemClick() then
+            self.itemProbe = { state = "seed", at = now, itemID = key.itemID }
+            self.marketPort:clickItemScan(key.itemID)
         end
         return
     end
@@ -360,9 +348,6 @@ function Core:onItemRows(itemKey)
     end
     if type(itemKey) ~= "table" or not Types.isItemKey(itemKey) then
         return
-    end
-    if self.itemProbe.state == "pending" and itemKey.itemID == self.itemProbe.itemID then
-        self.itemProbe.state = "ok"
     end
     local keyString = Types.keyString(itemKey)
     local _, itemKeys = self:ownedItemSets()
