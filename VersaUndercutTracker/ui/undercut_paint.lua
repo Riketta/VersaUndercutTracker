@@ -22,9 +22,24 @@ local Types = V.domain.Types
 ---@class UndercutPaintAdapter
 local UndercutPaint = {}
 local installed = false
---- Original text colors per row frame (rows are pooled and reused); weak
---- keys so released rows can be collected.
-local originalColors = setmetatable({}, { __mode = "k" })
+
+--- Strips inline color codes from a row text.
+---@param s string
+---@return string
+local function stripColorCodes(s)
+    return (s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+end
+
+--- Rewraps the row text in a red color code. The summary text carries
+--- inline quality-color codes (GetItemDisplayTextFromItemKey wraps every
+--- name - verified in the 1.60.1.70790 dump), and inline codes override
+--- FontString:SetTextColor per run: rewriting the text is the only
+--- reliable recolor.
+---@param s string
+---@return string
+function UndercutPaint.redWrapped(s)
+    return "|cffff2020" .. stripColorCodes(s) .. "|r"
+end
 
 ---@param frame table summary line frame
 ---@param elementData any the list index (number; 1 = the "All" header line)
@@ -60,17 +75,11 @@ local function paintRow(frame, elementData, notFirst)
         end
     end
     if bad then
-        if originalColors[frame] == nil then
-            local r, g, b = text:GetTextColor()
-            originalColors[frame] = { r, g, b }
-        end
-        text:SetTextColor(1, 0.15, 0.1)
-    else
-        local original = originalColors[frame]
-        if original then
-            text:SetTextColor(original[1], original[2], original[3])
-        end
+        text:SetText(UndercutPaint.redWrapped(text:GetText() or ""))
     end
+    -- Not bad: do nothing. Blizzard's Init rewrites the quality-coded text
+    -- on every rebind, and the owned beat re-inits the list each cycle, so a
+    -- stale red self-heals within one refresh.
 end
 
 --- Normalizes the two callback shapes of AddInitializedFrameCallback: the
