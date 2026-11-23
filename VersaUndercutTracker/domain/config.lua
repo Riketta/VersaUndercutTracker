@@ -11,10 +11,12 @@ local Config = {}
 
 --- Alert kinds the system knows. Channel routing and cooldowns key on these.
 Config.KINDS = { "undercut", "tied", "sold", "expired", "canceled", "lowqty", "noactive", "recovered" }
+Config.ITEM_CHANNELS = { auto = true, passive = true, click = true, off = true }
 
---- Item competitor-data channel: "auto" = refresh-probe first, degrading
---- to passive when the gate refuses (no UI interference); "passive" = only
---- opportunistic reads while the user browses; "click" = opt-in summary
+--- Item competitor-data channel: "auto" = refresh-probe first, degrading to
+--- the summary-row click rotation while the Auctions tab is visible (and to
+--- passive when it is not) when the gate refuses script refreshes; "passive"
+--- = only opportunistic reads while the user browses; "click" = always the
 --- click rotation (moves the Auctions tab selection); "off" = unmonitored.
 Config.ITEM_CHANNELS = { auto = true, passive = true, click = true, off = true }
 

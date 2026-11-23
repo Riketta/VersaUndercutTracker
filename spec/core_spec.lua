@@ -459,6 +459,35 @@ describe("domain core", function()
         assert.is_nil(core:status().notFirst["i:13935:0:0:0"])
     end)
 
+    it("auto degrades to the click rotation when the refresh probe fails", function()
+        core:onAhOpen()
+        owned.records = {
+            ownedRecord(178228136, 1, 0, { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false }),
+        }
+        core:onOwnedUpdated()
+        core:beatItems() -- fires the probe, pending
+        assert.equals("pending", core.itemProbe.state)
+        -- no ITEM_SEARCH_RESULTS_UPDATED ever lands: timeout marks failed
+        clock.t = clock.t + 11
+        market.supportsItemClick = function()
+            return true
+        end
+        market.clicked = nil
+        market.clickItemScan = function(self, itemID)
+            self.clicked = itemID
+        end
+        core:beatItems()
+        assert.equals("failed", core.itemProbe.state)
+        assert.equals(10123, market.clicked)
+        -- tab hidden: no clicks, silently passive
+        market.supportsItemClick = function()
+            return false
+        end
+        market.clicked = nil
+        core:beatItems()
+        assert.is_nil(market.clicked)
+    end)
+
     it("re-verdicts the last queried commodity on RECEIVED (payload-less)", function()
         core:onAhOpen()
         owned.records = { ownedRecord(178364562, 60, 0) }

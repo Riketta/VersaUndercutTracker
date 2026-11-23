@@ -310,8 +310,13 @@ function Core:beatItems()
             return
         end
         -- Probe failed: script refresh is gate-refused. "auto" degrades to
-        -- passive (opportunistic reads - no UI interference); the explicit
-        -- "click" channel opts into the summary-row rotation.
+        -- the CLICK rotation while the Auctions tab is visible (the proven
+        -- gate-clean item path - the row's own handler runs the query), else
+        -- to passive (opportunistic reads, no UI interference).
+        if self.marketPort.supportsItemClick and self.marketPort:supportsItemClick() then
+            self.itemCursor = (self.itemCursor % #itemKeys) + 1
+            self.marketPort:clickItemScan(itemKeys[self.itemCursor].itemID)
+        end
         return
     end
     if channel == "click" and self.marketPort.supportsItemClick and self.marketPort:supportsItemClick() then
