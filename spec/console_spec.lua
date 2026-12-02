@@ -81,6 +81,7 @@ describe("console adapter (settings)", function()
         -- the hook's verdict wins over the raw field echo
         ok, text = console:set("cancelkey", "ctrl-f13")
         assert.is_true(ok)
+        assert.equals("cancel key: CTRL-F13", text)
         ok, text = console:set("cancelkey", "ctrl-nope")
         assert.is_false(ok)
         assert.equals("unknown key: CTRL-NOPE", text)

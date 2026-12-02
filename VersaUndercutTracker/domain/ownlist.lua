@@ -14,7 +14,8 @@ V.domain = V.domain or {}
 ---@field baselines table<number, number> auctionID -> first-seen quantity
 ---@field ledgerSeen table<string, boolean> auctionID:qty:gold signatures
 ---@field cancelRequested table<number, number> auctionID -> session-seconds stamp of the request (any number is truthy to the classifier)
----@field cancelConfirmed table<number, number> auctionID -> stamp; the house honored the request (AUCTION_CANCELED) and the owned snapshot has not landed yet
+---@field cancelConfirmed table<number, number> auctionID -> stamp; the house
+---honored the request (AUCTION_CANCELED) and the owned snapshot has not landed yet
 ---@field expiredHints table<number, boolean>
 ---@field cancelWindowUntil number session-seconds stamp: closures and new
 ---ledger rows inside the window are cancel-attributed (the fork's cancel

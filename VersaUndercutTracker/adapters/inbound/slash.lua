@@ -143,11 +143,11 @@ function Slash.register(console)
                 replyAll((select(2, console:cancelList())))
             elseif a == "probe" then
                 -- probe [direct|popup|auto] <id>
-                local mode, rest = b:match("^(%S*)%s*(.*)$")
+                local mode, idText = b:match("^(%S*)%s*(.*)$")
                 if mode ~= "direct" and mode ~= "popup" and mode ~= "auto" then
-                    mode, rest = "direct", b
+                    mode, idText = "direct", b
                 end
-                replyAll((select(2, console:cancelProbe(tonumber(rest), mode))))
+                replyAll((select(2, console:cancelProbe(tonumber(idText), mode))))
             else
                 reply("usage: cancel [list | probe [direct|popup|auto] <auctionID>]")
             end
