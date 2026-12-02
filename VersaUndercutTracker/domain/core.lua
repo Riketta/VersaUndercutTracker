@@ -43,13 +43,18 @@ local Cancel = V.domain.Cancel
 ---@field slowdown number beat multiplier: configured cadence x this (1 = none)
 ---@field lastOwnedRefreshAt number|nil coalescing stamp
 ---@field lastCancelIssuedAt number|nil pacing floor between issued cancels
+---@field lastCancelSkip table|nil {reason: string, at: number}: the last held-click echo
 ---@field dropSeenSinceCancel boolean a throttle drop landed while a cancel was pending
 ---@field sendStamps number[] session-seconds of every message VUT sent (window)
 local Core = {}
 Core.__index = Core
 
---- Backoff after a throttle drop: skip channel beats for a few seconds.
-local THROTTLE_BACKOFF_SECONDS = 3
+--- Backoff after a throttle drop: skip channel beats and hold cancels for a
+--- short window. The beat CADENCES (configured x slowdown below) are the real
+--- limiter - this only covers the burst right after a drop, so it stays short:
+--- drops land even at low send rates, and a long window blocked cancels for
+--- most of a busy session.
+local THROTTLE_BACKOFF_SECONDS = 1
 --- Adaptive pacing: every throttle drop DOUBLES the beat cadences (capped),
 --- a clean window halves them back. The fork's effective budget is lower
 --- than the documented 100 searches/min once the UI and co-resident addons
@@ -65,10 +70,21 @@ local THROTTLE_WINDOW_SECONDS = 60
 local OWNED_REFRESH_MIN_SECONDS = 0.5
 --- Cancel pacing against the house's rate limit: never issue inside the
 --- post-drop backoff, keep this floor between issued cancels (observed: the
---- fourth of four ~1s-spaced cancels was silently dropped), and pause the
---- market beats around each cancel so the confirmation push has room.
+--- fourth of four ~1s-spaced cancels was silently dropped). The market beats
+--- hold for the whole time a cancel awaits the house plus a quiet window after
+--- each issue (Core:marketHeld) so the confirmation push has room; the owned
+--- beat keeps running - it is the truth channel that frees a request the house
+--- never honored. No owned query rides out right behind the cancel either:
+--- two messages in one frame is the burst this fork's limiter drops, and a
+--- dropped owned query would read as a dropped cancel (dropSeenSinceCancel).
 local CANCEL_MIN_INTERVAL = 2
 local CANCEL_PAUSE_SECONDS = 2
+--- Click debounce: a double-click is one intent. Clicks this close after an
+--- issued cancel are ignored without an echo.
+local CANCEL_DEBOUNCE_SECONDS = 0.5
+--- A held click (cancel in flight, post-drop window, pacing floor) echoes its
+--- reason once per window - spamming the button must not spam the chat.
+local CANCEL_SKIP_ECHO_SECONDS = 2
 --- AUCTION_CANCELED attribution window: with one request in flight the push
 --- confirms that lot (the fork's payload is not an auctionID).
 local CANCEL_HINT_WINDOW = 10
@@ -108,6 +124,7 @@ function Core.new(deps)
         slowdown = 1,
         lastOwnedRefreshAt = nil,
         lastCancelIssuedAt = nil,
+        lastCancelSkip = nil,
         dropSeenSinceCancel = false,
         sendStamps = {},
     }, Core)
@@ -189,7 +206,7 @@ function Core:onThrottleDrop()
     self.lastDropAt = now
     self.throttleStamps[#self.throttleStamps + 1] = now
     -- A drop while a cancel awaits the house most likely WAS that cancel.
-    if next(self.ownlist.cancelRequested) then
+    if self:pendingCancelCount() > 0 then
         self.dropSeenSinceCancel = true
     end
     self.slowdown = math.min(SLOWDOWN_MAX, (self.slowdown or 1) * 2)
@@ -403,7 +420,7 @@ function Core:beatCommodities()
         return
     end
     local now = self.clock:now()
-    if now < self.throttleUntil then
+    if self:marketHeld(now) then
         return
     end
     local ids = (self:ownedItemSets())
@@ -433,8 +450,9 @@ function Core:beatItems()
     if channel == "off" or channel == "passive" then
         return
     end
-    -- Same budget as the commodity beat: a throttle drop pauses it too.
-    if self.clock:now() < self.throttleUntil then
+    -- Same budget as the commodity beat: throttle drops and an in-flight
+    -- cancel pause it too.
+    if self:marketHeld(self.clock:now()) then
         return
     end
     local _, itemKeys = self:ownedItemSets()
@@ -626,6 +644,54 @@ end
 
 -- ===== cancel port (hardware-driven: see adapters/outbound/ah_cancel.lua) ===
 
+--- Cancels still awaiting the house on lots the own list holds. Entries for
+--- ids the list never had do not count: the fork's cancel payloads are not
+--- owned auctionIDs (the post-hook argument is untrustworthy), and such an
+--- entry must never hold the beats or the button.
+---@return number
+function Core:pendingCancelCount()
+    local active = self.ownlist.active
+    local count = 0
+    for auctionID in pairs(self.ownlist.cancelRequested) do
+        if active[auctionID] then
+            count = count + 1
+        end
+    end
+    return count
+end
+
+--- True while the market beats must not send: the post-drop backoff, a
+--- cancel awaiting the house, or the quiet window right after an issue.
+---@param now number session clock seconds
+---@return boolean
+function Core:marketHeld(now)
+    if now < self.throttleUntil then
+        return true
+    end
+    if self.lastCancelIssuedAt and (now - self.lastCancelIssuedAt) < CANCEL_PAUSE_SECONDS then
+        return true
+    end
+    return self:pendingCancelCount() > 0
+end
+
+--- A held click: records the reason and returns the result. The echo goes out
+--- once per CANCEL_SKIP_ECHO_SECONDS per reason; repeats are silent.
+---@param result CancelResult
+---@param reason string pending|throttled|pacing
+---@param message string the echo text
+---@param now number session clock seconds
+---@return CancelResult
+function Core:holdCancel(result, reason, message, now)
+    result.message = message
+    local last = self.lastCancelSkip
+    if last and last.reason == reason and (now - last.at) < CANCEL_SKIP_ECHO_SECONDS then
+        result.silent = true
+    else
+        self.lastCancelSkip = { reason = reason, at = now }
+    end
+    return result
+end
+
 --- The cancel plan for the current state (domain/cancel.lua). Costs are a
 --- client read per lot, looked up only when the caller will show them.
 ---@param withCosts boolean|nil
@@ -661,8 +727,11 @@ end
 --- sat unconfirmed until the next manual cancel flushed them; the fourth of
 --- four ~1s-spaced cancels was dropped by the throttle). Nothing is issued
 --- inside the post-drop backoff either, and a floor of CANCEL_MIN_INTERVAL
---- separates issued cancels. Mode "popup" opens Blizzard's dialog and
---- leaves Accept to the user; "auto" clicks Accept in-stack.
+--- separates issued cancels. A click inside the debounce window is ignored
+--- without an echo; a held click echoes its reason once per window (a queue
+--- cannot exist here: the restricted call only runs on a hardware-event stack,
+--- so the next lot always needs the next click). Mode "popup" opens Blizzard's
+--- dialog and leaves Accept to the user; "auto" clicks Accept in-stack.
 ---@return CancelResult
 function Core:cancelUndercut()
     local plan = self:planCancel(true)
@@ -687,20 +756,37 @@ function Core:cancelUndercut()
         result.message = "cancel port not wired"
         return result
     end
-    if plan.pending > 0 then
-        result.message = ("waiting for the house to confirm the last cancel (%d pending)"):format(plan.pending)
+    local now = self.clock:now()
+    -- Debounce: a double-click is one intent - no echo, no second request.
+    if self.lastCancelIssuedAt and (now - self.lastCancelIssuedAt) < CANCEL_DEBOUNCE_SECONDS then
+        result.silent = true
         return result
     end
-    local now = self.clock:now()
+    local inFlight = self:pendingCancelCount()
+    if inFlight > 0 then
+        local note = self.dropSeenSinceCancel and ", throttle drop seen" or ""
+        return self:holdCancel(
+            result,
+            "pending",
+            ("waiting for the house to confirm the last cancel (%d pending%s)"):format(inFlight, note),
+            now
+        )
+    end
     if now < self.throttleUntil then
-        result.message = ("auction house is throttling - try in %ds"):format(math.ceil(self.throttleUntil - now))
-        return result
+        return self:holdCancel(
+            result,
+            "throttled",
+            ("auction house is throttling - try in %ds"):format(math.ceil(self.throttleUntil - now)),
+            now
+        )
     end
     if self.lastCancelIssuedAt and (now - self.lastCancelIssuedAt) < CANCEL_MIN_INTERVAL then
-        result.message = ("wait %ds between cancels"):format(
-            math.ceil(CANCEL_MIN_INTERVAL - (now - self.lastCancelIssuedAt))
+        return self:holdCancel(
+            result,
+            "pacing",
+            ("wait %ds between cancels"):format(math.ceil(CANCEL_MIN_INTERVAL - (now - self.lastCancelIssuedAt))),
+            now
         )
-        return result
     end
     local mode = self.settings.cancelMode or "direct"
     local batch = math.max(1, math.floor((self.settings.cancelBatch or 1) + 0.5))
@@ -723,6 +809,7 @@ function Core:cancelUndercut()
             end
             result.cost = result.cost + (entry.cost or 0)
             result.lots[#result.lots + 1] = entry
+            self.lastCancelSkip = nil
             if mode == "popup" then
                 -- Blizzard's Accept issues the call; the post-hook marks it.
                 result.opened = result.opened + 1
@@ -738,13 +825,9 @@ function Core:cancelUndercut()
             end
         end
     end
-    if result.requested > 0 then
-        -- Room for the confirmation push: the market beats hold off briefly,
-        -- and one owned refresh goes out (we never get here inside a
-        -- throttle window - see above).
-        self.throttleUntil = math.max(self.throttleUntil, now + CANCEL_PAUSE_SECONDS)
-        self:refreshOwned(true)
-    end
+    -- No owned query right behind the cancel (see the pacing constants): the
+    -- AUCTION_CANCELED push pulls a fresh snapshot; without one the owned beat
+    -- lands the truth and reconcileCancels frees the request.
     result.remaining = math.max(0, plan.count - result.requested - result.opened - result.notCancelable)
     return result
 end
@@ -810,20 +893,23 @@ end
 --- after its request was never honored (a hardware/taint block pcall may not
 --- surface, or the throttle dropped the message). Flags the refusal for the
 --- button and drops the pending mark so the next click does not skip the lot
---- forever.
+--- forever. A request whose id the own list never held is swept silently -
+--- it is not a lot, it is a fork payload quirk, and it must not hold anything.
 ---@param now number session clock seconds
 function Core:reconcileCancels(now)
     local pending = self.ownlist.cancelRequested
     local dropped = self.dropSeenSinceCancel
     local limit = dropped and CANCEL_CONFIRM_AFTER_DROP_SECONDS or CANCEL_CONFIRM_SECONDS
     for auctionID, requestedAt in pairs(pending) do
-        if self.ownlist.active[auctionID] and type(requestedAt) == "number" and (now - requestedAt) >= limit then
+        if type(requestedAt) == "number" and (now - requestedAt) >= limit then
             pending[auctionID] = nil
-            self.cancelBlocked = {
-                at = now,
-                message = dropped and "cancel dropped by the house throttle - click again"
-                    or ("no cancel confirmation %ds after the request"):format(limit),
-            }
+            if self.ownlist.active[auctionID] then
+                self.cancelBlocked = {
+                    at = now,
+                    message = dropped and "cancel dropped by the house throttle - click again"
+                        or ("no cancel confirmation %ds after the request"):format(limit),
+                }
+            end
         end
     end
 end
@@ -913,7 +999,7 @@ function Core:status()
         }
     end
     -- Cancel button state: planned lot count (no cost reads), stale keys,
-    -- pending confirmations and the last refusal (display policy is
+    -- cancels awaiting the house and the last refusal (display policy is
     -- domain-side; the button only renders).
     local cancelPlan = self:planCancel(false)
     return {
@@ -931,7 +1017,7 @@ function Core:status()
         cancel = {
             count = cancelPlan.count,
             stale = #cancelPlan.stale,
-            pending = cancelPlan.pending,
+            pending = self:pendingCancelCount(),
             blocked = self.cancelBlocked and self.cancelBlocked.message or nil,
         },
         cancelMode = self.settings.cancelMode,

@@ -336,4 +336,34 @@ describe("domain cancel plan", function()
         }, label)
         assert.equals("cancel skipped: waiting for the house to confirm the last cancel (9 pending)", held[1])
     end)
+
+    it("echoes nothing for a debounced click or a repeated hold", function()
+        local plan = Cancel.plan(LOTS, VERDICTS, opts())
+        local lines = Cancel.echo({
+            requested = 0,
+            opened = 0,
+            lots = {},
+            notCancelable = 0,
+            remaining = 3,
+            cost = 0,
+            blocked = false,
+            message = "waiting for the house to confirm the last cancel (1 pending)",
+            silent = true,
+            plan = plan,
+        }, label)
+        assert.equals(0, #lines)
+        lines = Cancel.echo({
+            requested = 0,
+            opened = 0,
+            lots = {},
+            notCancelable = 0,
+            remaining = 3,
+            cost = 0,
+            blocked = false,
+            message = nil,
+            silent = true,
+            plan = plan,
+        }, label)
+        assert.equals(0, #lines)
+    end)
 end)

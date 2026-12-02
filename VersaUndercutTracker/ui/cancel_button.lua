@@ -29,13 +29,19 @@ CancelButton.clickCommand = "CLICK " .. CancelButton.NAME .. ":LeftButton"
 CancelButton.key = nil
 
 --- Button text per state: gold when there is work, grey when not, red while
---- the last cancel was refused (cleared by the next confirmed cancel).
+--- the last cancel was refused (cleared by the next confirmed cancel), and
+--- "waiting" while a cancel is in flight - a click is held until the house
+--- confirms, so the label says so instead of showing a count to click on.
 ---@param count number planned lots
 ---@param blocked string|nil last refusal message
+---@param pending number|nil cancels awaiting the house
 ---@return string
-function CancelButton.label(count, blocked)
+function CancelButton.label(count, blocked, pending)
     if blocked then
         return "|cffff4444Cancel (blocked)|r"
+    end
+    if (pending or 0) > 0 then
+        return "|cffffd100Cancel (waiting)|r"
     end
     if count > 0 then
         return ("|cffffd100Cancel (%d)|r"):format(count)
@@ -54,13 +60,15 @@ end
 ---@param key string|nil bound key
 ---@param mode string|nil cancel mode; direct adds no line
 ---@param throttle string|nil recent throttle summary
+---@param inFlight number|nil cancels awaiting the house (default: plan.pending)
 ---@return TooltipLine[]
-function CancelButton.tooltipLines(plan, blocked, label, key, mode, throttle)
+function CancelButton.tooltipLines(plan, blocked, label, key, mode, throttle, inFlight)
     ---@type TooltipLine[]
     local lines = {}
     local function add(text, red)
         lines[#lines + 1] = { text = text, red = red == true }
     end
+    local waiting = inFlight or plan.pending or 0
     add("VUT cancel - your lots that are not first in queue")
     add("(undercut or tied), all lots per item, no confirm dialog.")
     if mode and mode ~= "direct" then
@@ -74,8 +82,8 @@ function CancelButton.tooltipLines(plan, blocked, label, key, mode, throttle)
         add("Type /vut cancel probe in chat to diagnose.", true)
     end
     if plan.count == 0 then
-        if plan.pending > 0 then
-            add("Waiting for the auction house to confirm " .. plan.pending .. " cancel(s)...")
+        if waiting > 0 then
+            add("Waiting for the auction house to confirm " .. waiting .. " cancel(s)...")
         else
             add("Nothing to cancel right now.")
         end
@@ -85,6 +93,9 @@ function CancelButton.tooltipLines(plan, blocked, label, key, mode, throttle)
         end
         if plan.cost and plan.cost > 0 then
             add("Cancel cost: " .. Types.money(plan.cost))
+        end
+        if waiting > 0 then
+            add("Waiting for the auction house to confirm " .. waiting .. " cancel(s)...", true)
         end
     end
     for _, keyString in ipairs(plan.stale) do
@@ -120,8 +131,8 @@ end
 ---@param button table our button frame
 ---@param console ConsoleAdapter
 local function refresh(button, console)
-    local cancel = console:status().cancel or { count = 0, blocked = nil }
-    button:SetText(CancelButton.label(cancel.count or 0, cancel.blocked))
+    local cancel = console:status().cancel or { count = 0, blocked = nil, pending = 0 }
+    button:SetText(CancelButton.label(cancel.count or 0, cancel.blocked, cancel.pending))
 end
 
 --- Applies the cancel keybinding. The binding persists in Blizzard's own
@@ -222,7 +233,7 @@ function CancelButton.attach(console, settings)
         GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
         local tooltipLines = CancelButton.tooltipLines(plan, blocked, function(itemID)
             return console:itemLabel(itemID)
-        end, CancelButton.key, status.cancelMode, CancelButton.throttleLine(status))
+        end, CancelButton.key, status.cancelMode, CancelButton.throttleLine(status), cancel and cancel.pending or nil)
         for _, line in ipairs(tooltipLines) do
             if line.red then
                 GameTooltip:AddLine(line.text, 1, 0.3, 0.3, true)

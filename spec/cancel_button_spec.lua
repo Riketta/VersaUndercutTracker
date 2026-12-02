@@ -24,10 +24,15 @@ describe("ui cancel button (pure helpers)", function()
         assert.equals("CLICK VUTCancelUndercutButton:LeftButton", CancelButton.clickCommand)
     end)
 
-    it("labels by state: gold count, grey zero, red blocked", function()
+    it("labels by state: gold count, grey zero, red blocked, waiting in flight", function()
         assert.equals("|cffffd100Cancel (3)|r", CancelButton.label(3, nil))
         assert.equals("|cff888888Cancel (0)|r", CancelButton.label(0, nil))
         assert.equals("|cffff4444Cancel (blocked)|r", CancelButton.label(0, "ADDON_ACTION_BLOCKED"))
+        -- a cancel awaits the house: the click is held, so no count to click on
+        assert.equals("|cffffd100Cancel (waiting)|r", CancelButton.label(0, nil, 1))
+        assert.equals("|cffffd100Cancel (waiting)|r", CancelButton.label(2, nil, 1))
+        assert.equals("|cff888888Cancel (0)|r", CancelButton.label(0, nil, 0))
+        assert.equals("|cffff4444Cancel (blocked)|r", CancelButton.label(2, "ADDON_ACTION_BLOCKED", 1))
     end)
 
     it("tooltip lists the plan per item, cost and keybind hint", function()
@@ -85,6 +90,31 @@ describe("ui cancel button (pure helpers)", function()
             )
         )
         assert.equals("Waiting for the auction house to confirm 2 cancel(s)...", waiting[3])
+        -- lots still planned while one is in flight: the plan plus the hold
+        local plan = {
+            lots = {
+                {
+                    auctionID = 3,
+                    keyString = "i:852:14:0:0",
+                    itemID = 852,
+                    quantity = 1,
+                    unitPrice = 2000,
+                    state = "UNDERCUT",
+                    by = 100,
+                    cost = 25,
+                },
+            },
+            count = 1,
+            cost = 25,
+            stale = {},
+            pending = 0,
+            confirming = 0,
+        }
+        local mixed = texts(CancelButton.tooltipLines(plan, nil, label, nil, nil, nil, 1))
+        assert.equals("[Mace] 1 lot(s), 1 unit(s) @ 20s - undercut by 1s, cancel cost 25c", mixed[3])
+        assert.equals("Cancel cost: 25c", mixed[4])
+        assert.equals("!Waiting for the auction house to confirm 1 cancel(s)...", mixed[5])
+        assert.equals("Macro: /click VUTCancelUndercutButton   Keybind: /vut set cancelkey CTRL-F1", mixed[#mixed])
     end)
 
     it("tooltip shows non-direct modes and recent throttle drops", function()

@@ -95,6 +95,7 @@ end
 ---@field cost number known cost of the issued lots
 ---@field blocked boolean the client refused a call
 ---@field message string|nil refusal or skip reason
+---@field silent boolean|nil nothing to echo: a debounced click or a repeated hold
 ---@field plan CancelPlan the plan the batch was cut from
 
 --- Builds the cancel plan.
@@ -313,6 +314,9 @@ end
 ---@return string[] lines
 function Cancel.echo(result, label)
     local lines = {}
+    if result.silent then
+        return lines
+    end
     if result.blocked then
         lines[1] = ("cancel refused: %s - type /vut cancel probe in chat"):format(tostring(result.message or "blocked"))
     elseif result.requested > 0 then

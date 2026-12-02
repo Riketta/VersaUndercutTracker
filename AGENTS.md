@@ -224,8 +224,11 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   shared with the UI and co-resident addons; the throttle-drop backoff is
   the safety valve.
 - Adaptive pacing: every `AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED` skips
-  channel beats for 3 s AND doubles all three beats (`Core:cadence()` =
-  configured x slowdown, cap x8); a clean window of 20 s halves it back.
+  channel beats and holds cancels for 1 s AND doubles all three beats
+  (`Core:cadence()` = configured x slowdown, cap x8); a clean window of 20 s
+  halves it back. The skip only covers the burst right after a drop - the
+  slowed cadence is the real limiter, and drops land even at low send rates,
+  so a longer window just blocked cancels.
   The timer driver self-reschedules and reads the effective cadence before
   every beat, so no restart is needed. Drops are counted in
   `status().throttle` (total, last-minute, VUT's own sends last-minute, age,
@@ -252,11 +255,22 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   deepest undercut first. ONE request in flight: while any cancel awaits the
   house's confirmation the next click holds - the AUCTION_CANCELED push
   confirms the pending lot (one candidate, payload-less on this fork), so a
-  click cadence of ~2 s works; nothing is issued inside the 3 s post-drop
+  click cadence of ~2 s works; nothing is issued inside the 1 s post-drop
   window or within 2 s of the last issued cancel, and a drop seen while a
   cancel is pending shortens the confirmation grace from 8 s to 3 s
-  ("cancel dropped by the house throttle - click again"). Market beats pause
-  2 s around each cancel. `cancelMode` picks the path:
+  ("cancel dropped by the house throttle - click again"; the hold line names a
+  drop seen meanwhile). Spam control: a click within 0.5 s of an issued cancel
+  is ignored without an echo, and a held click echoes its reason once per 2 s
+  per reason - a queue cannot exist here, the restricted call only runs on a
+  hardware-event stack, so the next lot always needs the next click (the
+  label reads `Cancel (waiting)` while in flight). Market beats
+  (`Core:marketHeld`) hold for the whole in-flight window plus 2 s after each
+  issue; the owned beat keeps running (it frees a request the house never
+  honored) and NO owned query rides out beside the cancel - two messages in
+  one frame is the burst the fork drops, and a dropped owned query would read
+  as a dropped cancel. In-flight = a requested lot the own list still holds;
+  foreign ids (the post-hook's untrustworthy payload) neither hold nor block.
+  `cancelMode` picks the path:
   `direct` calls the API from the button's OnClick; `popup` opens Blizzard's
   `CANCEL_AUCTION` dialog and the user clicks Accept; `auto` opens it and
   clicks Accept inside the same OnClick - all three keep the restricted

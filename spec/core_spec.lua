@@ -557,7 +557,11 @@ describe("domain core", function()
         core:onThrottleDrop()
         core:beatCommodities()
         assert.equals(1, #market.commodityQueries)
-        clock.t = clock.t + 4
+        -- a short window: the slowed cadence, not the skip, does the pacing
+        clock.t = clock.t + 0.5
+        core:beatCommodities()
+        assert.equals(1, #market.commodityQueries)
+        clock.t = clock.t + 0.6
         core:beatCommodities()
         assert.equals(2, #market.commodityQueries)
     end)
@@ -592,7 +596,7 @@ describe("domain core", function()
         assert.equals(3, core:status().cancel.count)
     end
 
-    it("cancelUndercut issues one batch, marks the lot pending and refreshes owned", function()
+    it("cancelUndercut issues one batch, marks the lot pending and sends nothing else", function()
         seedCancelPlan()
         local refreshes = owned.refreshes
         local r = core:cancelUndercut()
@@ -603,7 +607,10 @@ describe("domain core", function()
         assert.equals(5, r.cost)
         assert.is_false(r.blocked)
         assert.is_not_nil(core.ownlist.cancelRequested[2])
-        assert.is_true(owned.refreshes > refreshes)
+        -- no owned query rides out beside the cancel: the push pulls it, the
+        -- owned beat is the fallback (a burst is what the fork's limiter drops)
+        assert.equals(refreshes, owned.refreshes)
+        assert.equals(1, core:status().cancel.pending)
         -- the pending lot leaves the plan until the snapshot confirms it
         assert.equals(2, core:status().cancel.count)
         -- canceled lots classify quietly once the snapshot lands
@@ -625,6 +632,7 @@ describe("domain core", function()
         assert.equals(1, first.remaining)
         -- ONE request in flight: the next click waits for the owned snapshot
         -- (a burst outruns the confirmation channel - observed in game)
+        clock.t = clock.t + 0.6
         local held = core:cancelUndercut()
         assert.equals(0, held.requested)
         assert.equals(2, #cancelPort.calls)
@@ -675,7 +683,7 @@ describe("domain core", function()
         assert.equals("2", table.concat(cancelPort.popupAccepts, ","))
         assert.equals(0, #cancelPort.calls)
         assert.is_not_nil(core.ownlist.cancelRequested[2])
-        assert.is_true(owned.refreshes > refreshes)
+        assert.equals(refreshes, owned.refreshes)
         cancelPort.refuse = true
         cancelPort.refuseMessage = "ADDON_ACTION_BLOCKED"
         core.ownlist.cancelRequested[2] = nil
@@ -761,12 +769,15 @@ describe("domain core", function()
         clock.t = clock.t + 0.6
         core:onCanceledHint()
         assert.equals(sent + 1, owned.refreshes)
-        -- the cancel hint right after a cancel rides on that answer
+        -- a cancel sends nothing beside itself: the push is what pulls the
+        -- snapshot, and the hints right behind it ride on that answer
         seedCancelPlan()
+        clock.t = clock.t + 0.6
         sent = owned.refreshes
         core:cancelUndercut()
-        assert.equals(sent + 1, owned.refreshes)
+        assert.equals(sent, owned.refreshes)
         core:onCanceledHint()
+        assert.equals(sent + 1, owned.refreshes)
         core:onExpiredHint(3)
         assert.equals(sent + 1, owned.refreshes)
         core:beatOwned()
@@ -785,7 +796,7 @@ describe("domain core", function()
         core:onThrottleDrop()
         core:beatItems()
         assert.is_nil(market.refreshed)
-        clock.t = clock.t + 4
+        clock.t = clock.t + 1
         core:beatItems()
         assert.equals(10123, market.refreshed)
     end)
@@ -901,10 +912,20 @@ describe("domain core", function()
         assert.is_not_nil(core.ownlist.cancelConfirmed[2])
         assert.equals(0, core:status().cancel.pending)
         assert.equals(2, core:status().cancel.count)
+        clock.t = clock.t + 0.6
         local r = core:cancelUndercut()
         assert.equals(0, r.requested)
-        -- both the throttle window the cancel opened and the floor are 2s
-        assert.equals("auction house is throttling - try in 2s", r.message)
+        -- the pacing floor (2s) outlives the confirmation; its echo is not the
+        -- throttle's - no drop happened
+        assert.equals("wait 2s between cancels", r.message)
+        assert.is_nil(r.silent)
+        -- a repeat inside the echo window carries the reason but stays silent
+        r = core:cancelUndercut()
+        assert.equals("wait 2s between cancels", r.message)
+        assert.is_true(r.silent)
+        assert.equals(0, #require("VersaUndercutTracker.domain.cancel").echo(r, function()
+            return "x"
+        end))
         clock.t = clock.t + 2
         r = core:cancelUndercut()
         assert.equals(1, r.requested)
@@ -938,27 +959,83 @@ describe("domain core", function()
         assert.equals(3, core:status().cancel.count)
     end)
 
-    it("nothing is issued inside the throttle window; beats pause around a cancel", function()
+    it("nothing is issued inside the throttle window; beats hold while a cancel is in flight", function()
         seedCancelPlan()
         core:onThrottleDrop()
         local r = core:cancelUndercut()
         assert.equals(0, r.requested)
-        assert.equals("auction house is throttling - try in 3s", r.message)
+        assert.equals("auction house is throttling - try in 1s", r.message)
         assert.equals(0, #cancelPort.calls)
         -- VUT's own traffic is counted next to the drops (the AH-open refresh)
         assert.equals(1, core:status().throttle.recent)
         assert.equals(1, core:status().throttle.sent)
-        clock.t = clock.t + 3
+        clock.t = clock.t + 1
         r = core:cancelUndercut()
         assert.equals(1, r.requested)
-        -- cancel + its owned refresh
-        assert.equals(3, core:status().throttle.sent)
+        -- the cancel alone: no owned query beside it
+        assert.equals(2, core:status().throttle.sent)
         local queries = #market.commodityQueries
         core:beatCommodities()
         assert.equals(queries, #market.commodityQueries)
+        -- past the post-issue quiet window but still unconfirmed: still held
         clock.t = clock.t + 2.1
+        core:beatCommodities()
+        assert.equals(queries, #market.commodityQueries)
+        assert.equals(2, core:status().throttle.sent)
+        -- the push confirms: it pulls the snapshot and the beats resume
+        core:onCanceledHint()
+        assert.equals(3, core:status().throttle.sent)
         core:beatCommodities()
         assert.equals(queries + 1, #market.commodityQueries)
         assert.equals(4, core:status().throttle.sent)
+    end)
+
+    it("a click inside the debounce window after an issue is ignored without an echo", function()
+        seedCancelPlan()
+        assert.equals(1, core:cancelUndercut().requested)
+        clock.t = clock.t + 0.3
+        local spam = core:cancelUndercut()
+        assert.equals(0, spam.requested)
+        assert.is_true(spam.silent)
+        assert.is_nil(spam.message)
+        assert.equals(1, #cancelPort.calls)
+        -- past the window the pending hold speaks - once per echo window
+        clock.t = clock.t + 0.3
+        local held = core:cancelUndercut()
+        assert.equals("waiting for the house to confirm the last cancel (1 pending)", held.message)
+        assert.is_nil(held.silent)
+        held = core:cancelUndercut()
+        assert.equals("waiting for the house to confirm the last cancel (1 pending)", held.message)
+        assert.is_true(held.silent)
+        clock.t = clock.t + 2
+        held = core:cancelUndercut()
+        assert.is_nil(held.silent)
+        -- no drop happened: the hold never claims the house is throttling
+        assert.is_nil(core.lastThrottleAt)
+    end)
+
+    it("a throttle drop while pending is named in the hold", function()
+        seedCancelPlan()
+        core:cancelUndercut()
+        core:onThrottleDrop()
+        clock.t = clock.t + 0.6
+        local held = core:cancelUndercut()
+        assert.equals("waiting for the house to confirm the last cancel (1 pending, throttle drop seen)", held.message)
+        assert.equals(1, core:status().cancel.pending)
+    end)
+
+    it("a pending id the own list never held neither holds nor blocks", function()
+        seedCancelPlan()
+        -- Blizzard's own cancel path: the post-hook argument is not an owned id
+        core:markCancelRequested(999999)
+        assert.equals(0, core:status().cancel.pending)
+        core:beatCommodities()
+        assert.equals(1, #market.commodityQueries)
+        assert.equals(3, core:status().cancel.count)
+        -- swept silently once past the grace; never flagged as a dropped cancel
+        clock.t = clock.t + 9
+        core:onOwnedUpdated()
+        assert.is_nil(core.ownlist.cancelRequested[999999])
+        assert.is_nil(core.cancelBlocked)
     end)
 end)

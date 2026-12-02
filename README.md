@@ -25,7 +25,7 @@ and toast channels.
   per-kind cooldown); recovering to first-in-queue gets a quiet notice.
 - **Adaptive pacing**: the auction house rate-limits messages shared with
   the Blizzard UI and other addons. Every throttle drop skips channel beats
-  for 3 s and doubles all poll cadences (cap x8); 20 s without drops halves
+  for 1 s and doubles all poll cadences (cap x8); 20 s without drops halves
   them back. Drops are announced in chat (`[Auction House] throttled VUT -
   N drop(s) in the last minute, scans slowed xM`; `/vut channel throttle.chat
   off` silences) and shown in `/vut status`.
@@ -36,8 +36,10 @@ and toast channels.
   client, so the call runs inside the button's own OnClick: one click (or a
   keypress bound to `/click VUTCancelUndercutButton`) cancels one batch.
   One request is in flight at a time: the next click holds until the house
-  confirms the previous one (~2 s per lot). Nothing is issued while the
-  house is throttling; a cancel the throttle dropped is reported as
+  confirms the previous one (~2 s per lot); market scans pause meanwhile.
+  Clicks within 0.5 s of an issued cancel are ignored, and a held click
+  explains itself once per 2 s. Nothing is issued while the house is
+  throttling; a cancel the throttle dropped is reported as
   "cancel dropped by the house throttle - click again".
   `cancelmode popup`/`auto` route through Blizzard's own cancel dialog
   instead of the direct API call.
