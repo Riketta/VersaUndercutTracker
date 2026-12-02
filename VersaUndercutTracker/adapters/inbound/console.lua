@@ -9,16 +9,19 @@ _G.VUT = V
 V.adapters = V.adapters or {}
 
 local Config = V.domain.Config
+local Cancel = V.domain.Cancel
 
 ---@class ConsoleAdapter
 ---@field core table ControlPort implementor
 ---@field settings Settings the shared live settings table
 ---@field persist PersistencePort|nil
 ---@field onSettingsChanged fun()|nil
+---@field onCancelKeyChanged (fun(key: string|nil, previous: string|nil): boolean, string))|nil
+---applies the Cancel button keybinding after cancelKey changes
 local Console = {}
 Console.__index = Console
 
----@param deps table {core, settings, persist?, onSettingsChanged?}
+---@param deps table {core, settings, persist?, onSettingsChanged?, onCancelKeyChanged?}
 ---@return ConsoleAdapter
 function Console.new(deps)
     return setmetatable({
@@ -26,7 +29,15 @@ function Console.new(deps)
         settings = deps.settings,
         persist = deps.persist,
         onSettingsChanged = deps.onSettingsChanged,
+        onCancelKeyChanged = deps.onCancelKeyChanged,
     }, Console)
+end
+
+--- Chat echo for button-originated feedback. The slash adapter's reply
+--- routes through here so the prefix and wording live in one place.
+---@param text string
+function Console.echo(text)
+    print("|cff33ccffVUT|r " .. text)
 end
 
 local function shallowCopy(settings)
@@ -65,7 +76,14 @@ local SET_ALIASES = {
     soundfile = "soundFile",
     flash = "flashSeconds",
     toast = "toastSeconds",
+    cancelbatch = "cancelBatch",
+    cancelkey = "cancelKey",
+    cancelmode = "cancelMode",
 }
+
+-- Known settings are the defaulted field names, not "has a non-nil value":
+-- cancelKey and soundFile are legitimate settings whose default is nil.
+local KNOWN_KEYS = Config.SETTABLE
 
 --- Applies one top-level setting. Value may be raw (number/string/boolean).
 --- Returns ok plus a readable summary.
@@ -75,16 +93,32 @@ local SET_ALIASES = {
 ---@return string message
 function Console:set(key, value)
     local realKey = SET_ALIASES[key] or key
-    if self.settings[realKey] == nil then
+    if not KNOWN_KEYS[realKey] then
         return false, "unknown setting: " .. tostring(key)
     end
+    local previous = self.settings[realKey]
     local candidate = shallowCopy(self.settings)
     candidate[realKey] = value
     local coerced = Config.coerce(candidate)
     for k, v in pairs(coerced) do
         self.settings[k] = v
     end
+    -- pairs() never yields a nil field: a value coerced back to nil
+    -- (cancelkey off, empty soundfile) must be cleared explicitly.
+    self.settings[realKey] = coerced[realKey]
     self:commit()
+    if realKey == "cancelKey" and self.onCancelKeyChanged then
+        if type(value) == "string" and value ~= "" and self.settings.cancelKey == nil then
+            return false, "unknown key: " .. tostring(value)
+        end
+        -- The binding is the button's; its verdict (unknown key, saved) is
+        -- what the user needs to see, not the raw field echo.
+        local ok, text = self.onCancelKeyChanged(self.settings.cancelKey, previous)
+        if ok == false then
+            return false, text or "keybind failed"
+        end
+        return true, text or ("cancelKey = " .. tostring(self.settings.cancelKey))
+    end
     return true, ("%s = %s"):format(realKey, tostring(self.settings[realKey]))
 end
 
@@ -163,6 +197,70 @@ end
 function Console:probe()
     self.core.itemProbe = { state = "unknown", at = 0, itemID = nil }
     return true, "item probe re-armed (fires on the next item beat)"
+end
+
+-- ===== cancel (hardware-driven: call only from OnClick / slash / /click / keybind)
+
+---@param itemID number
+---@return string
+function Console:itemLabel(itemID)
+    return self.core:itemLabel(itemID)
+end
+
+--- Dry run: the lots a Cancel click would cancel, with costs.
+---@param withCosts boolean|nil
+---@return CancelPlan
+function Console:planCancel(withCosts)
+    return self.core:planCancel(withCosts)
+end
+
+--- One batch of undercut/tied lots. Returns ok=false when nothing was issued
+--- (nothing to do, refused, house closed) plus the chat lines to echo.
+---@return boolean ok
+---@return string[] lines
+function Console:cancel()
+    local result = self.core:cancelUndercut()
+    return result.requested > 0,
+        Cancel.echo(result, function(itemID)
+            return self.core:itemLabel(itemID)
+        end)
+end
+
+--- /vut cancel list
+---@return boolean ok
+---@return string[] lines
+function Console:cancelList()
+    local plan = self.core:planCancel(true)
+    return true, Cancel.describe(plan, function(itemID)
+        return self.core:itemLabel(itemID)
+    end)
+end
+
+--- /vut cancel probe [mode] [id]: one cancel through direct|popup|auto,
+--- reported verbatim. Type it in chat (a hardware event) - from a timer the
+--- client blocks the call.
+---@param auctionID number|nil
+---@param mode string|nil direct|popup|auto
+---@return boolean ok
+---@return string[] lines
+function Console:cancelProbe(auctionID, mode)
+    local r = self.core:cancelProbe(auctionID, mode)
+    local lines = {}
+    if r.auctionID then
+        local verdict = "cancel call issued (" .. r.mode .. " path passed)"
+        if not r.ok then
+            verdict = "refused: " .. tostring(r.message)
+        elseif r.mode == "popup" then
+            verdict = "dialog opened - click Accept (Blizzard's handler issues the call)"
+        end
+        lines[1] = ("probe auctionID=%d [%s]: %s"):format(r.auctionID, r.mode, verdict)
+    else
+        lines[1] = tostring(r.message)
+    end
+    if r.ok and r.mode ~= "popup" then
+        lines[2] = "the lot must vanish from your auctions within ~3s; still listed after 8s flags 'blocked'"
+    end
+    return r.ok, lines
 end
 
 V.adapters.ConsoleAdapter = Console

@@ -2,6 +2,7 @@ require("VersaUndercutTracker.domain.types")
 require("VersaUndercutTracker.domain.config")
 require("VersaUndercutTracker.domain.ownlist")
 require("VersaUndercutTracker.domain.queue")
+require("VersaUndercutTracker.domain.cancel")
 require("VersaUndercutTracker.domain.alerts")
 local Core = require("VersaUndercutTracker.domain.core")
 
@@ -47,7 +48,7 @@ local function ownedRecord(auctionID, quantity, status, opts)
 end
 
 describe("domain core", function()
-    local core, clock, owned, market, notify
+    local core, clock, owned, market, notify, cancelPort
 
     before_each(function()
         clock = {
@@ -102,6 +103,38 @@ describe("domain core", function()
                 self.dispatched[#self.dispatched + 1] = alert
             end,
         }
+        cancelPort = {
+            calls = {},
+            popups = {},
+            popupAccepts = {},
+            refuse = false,
+            refuseMessage = nil,
+            noCancel = {},
+            cancel = function(self, auctionID)
+                self.calls[#self.calls + 1] = auctionID
+                if self.refuse then
+                    return false, self.refuseMessage or "ADDON_ACTION_BLOCKED"
+                end
+                return true, nil
+            end,
+            popup = function(self, auctionID)
+                self.popups[#self.popups + 1] = auctionID
+                return true, nil
+            end,
+            popupAccept = function(self, auctionID)
+                self.popupAccepts[#self.popupAccepts + 1] = auctionID
+                if self.refuse then
+                    return false, self.refuseMessage or "ADDON_ACTION_BLOCKED"
+                end
+                return true, nil
+            end,
+            cancelCost = function()
+                return 5
+            end,
+            canCancel = function(self, auctionID)
+                return not self.noCancel[auctionID]
+            end,
+        }
         core = Core.new({
             settings = require("VersaUndercutTracker.domain.config").defaults(),
             ownedPort = owned,
@@ -114,6 +147,7 @@ describe("domain core", function()
                 end,
             },
             persist = nil,
+            cancelPort = cancelPort,
         })
     end)
 
@@ -478,6 +512,7 @@ describe("domain core", function()
         market.hasItemResults = function()
             return false
         end
+        ---@diagnostic disable-next-line: duplicate-set-field
         market.supportsItemClick = function()
             return true
         end
@@ -489,6 +524,7 @@ describe("domain core", function()
         assert.equals(10123, market.clicked)
         assert.equals("seed", core.itemProbe.state)
         -- cold key and tab hidden: nothing fires (passive)
+        ---@diagnostic disable-next-line: duplicate-set-field
         market.supportsItemClick = function()
             return false
         end
@@ -531,5 +567,398 @@ describe("domain core", function()
         core:onItemRows({ itemID = 99999, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 })
         assert.equals(0, #notify.dispatched)
         assert.is_nil(core.verdicts["i:99999:0:0:0"])
+    end)
+
+    -- ===== cancel port ========================================================
+
+    -- Owns: lot 1 (13935 TIED, 3 units ahead), lot 2 (13932 UNDERCUT by 1s),
+    -- lot 3 (13933 UNDERCUT by 54c). Deepest undercut plans first: 2, 3, 1.
+    local function seedCancelPlan()
+        core:onAhOpen()
+        owned.records = {
+            ownedRecord(1, 60, 0),
+            ownedRecord(2, 20, 0, { itemID = 13932, itemLevel = 45 }),
+            ownedRecord(3, 10, 0, { itemID = 13933 }),
+        }
+        core:onOwnedUpdated()
+        market.rowsByItem = {
+            [13935] = { makeRow(954, 3), makeRow(954, 60, 60) },
+            [13932] = { makeRow(854, 10), makeRow(954, 20, 20) },
+            [13933] = { makeRow(900, 10), makeRow(954, 10, 10) },
+        }
+        core:onCommodityRows(13935)
+        core:onCommodityRows(13932)
+        core:onCommodityRows(13933)
+        assert.equals(3, core:status().cancel.count)
+    end
+
+    it("cancelUndercut issues one batch, marks the lot pending and refreshes owned", function()
+        seedCancelPlan()
+        local refreshes = owned.refreshes
+        local r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(2, r.lots[1].auctionID)
+        assert.equals("2", table.concat(cancelPort.calls, ","))
+        assert.equals(2, r.remaining)
+        assert.equals(5, r.cost)
+        assert.is_false(r.blocked)
+        assert.is_not_nil(core.ownlist.cancelRequested[2])
+        assert.is_true(owned.refreshes > refreshes)
+        -- the pending lot leaves the plan until the snapshot confirms it
+        assert.equals(2, core:status().cancel.count)
+        -- canceled lots classify quietly once the snapshot lands
+        local before = #notify.dispatched
+        owned.records = { ownedRecord(1, 60, 0), ownedRecord(3, 10, 0, { itemID = 13933 }) }
+        core:onOwnedUpdated()
+        assert.equals(before + 1, #notify.dispatched)
+        assert.equals("canceled", notify.dispatched[#notify.dispatched].kind)
+        assert.is_false(notify.dispatched[#notify.dispatched].routing.chat)
+        assert.is_nil(core.ownlist.cancelRequested[2])
+    end)
+
+    it("honors the batch size and holds while a previous cancel awaits confirmation", function()
+        seedCancelPlan()
+        core.settings.cancelBatch = 2
+        local first = core:cancelUndercut()
+        assert.equals(2, first.requested)
+        assert.equals("2,3", table.concat(cancelPort.calls, ","))
+        assert.equals(1, first.remaining)
+        -- ONE request in flight: the next click waits for the owned snapshot
+        -- (a burst outruns the confirmation channel - observed in game)
+        local held = core:cancelUndercut()
+        assert.equals(0, held.requested)
+        assert.equals(2, #cancelPort.calls)
+        assert.equals("waiting for the house to confirm the last cancel (2 pending)", held.message)
+        -- the house confirms: the snapshot drops the two lots
+        owned.records = { ownedRecord(1, 60, 0) }
+        core:onOwnedUpdated()
+        -- ... and the pacing floor has passed
+        clock.t = clock.t + 2
+        local second = core:cancelUndercut()
+        assert.equals(1, second.requested)
+        assert.equals(1, second.lots[1].auctionID)
+        assert.equals("2,3,1", table.concat(cancelPort.calls, ","))
+        assert.equals(0, second.remaining)
+        held = core:cancelUndercut()
+        assert.equals(0, held.requested)
+        assert.equals(3, #cancelPort.calls)
+        owned.records = {}
+        core:onOwnedUpdated()
+        assert.equals(0, core:status().cancel.count)
+        assert.equals(0, core:status().cancel.pending)
+    end)
+
+    it("popup mode opens Blizzard's dialog without issuing or marking", function()
+        seedCancelPlan()
+        core.settings.cancelMode = "popup"
+        core.settings.cancelBatch = 3 -- one dialog at a time regardless
+        local refreshes = owned.refreshes
+        local r = core:cancelUndercut()
+        assert.equals(1, r.opened)
+        assert.equals(0, r.requested)
+        assert.equals(2, r.remaining)
+        assert.equals("2", table.concat(cancelPort.popups, ","))
+        assert.equals(0, #cancelPort.calls)
+        -- nothing issued yet: the lot stays plannable until Accept
+        assert.is_nil(core.ownlist.cancelRequested[2])
+        assert.equals(3, core:status().cancel.count)
+        assert.equals(refreshes, owned.refreshes)
+    end)
+
+    it("auto mode opens the dialog and clicks Accept in the same call", function()
+        seedCancelPlan()
+        core.settings.cancelMode = "auto"
+        local refreshes = owned.refreshes
+        local r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(0, r.opened)
+        assert.equals("2", table.concat(cancelPort.popupAccepts, ","))
+        assert.equals(0, #cancelPort.calls)
+        assert.is_not_nil(core.ownlist.cancelRequested[2])
+        assert.is_true(owned.refreshes > refreshes)
+        cancelPort.refuse = true
+        cancelPort.refuseMessage = "ADDON_ACTION_BLOCKED"
+        core.ownlist.cancelRequested[2] = nil
+        clock.t = clock.t + 2
+        r = core:cancelUndercut()
+        assert.is_true(r.blocked)
+        assert.equals("ADDON_ACTION_BLOCKED", r.message)
+    end)
+
+    it("probe modes route through the chosen path", function()
+        seedCancelPlan()
+        local r = core:cancelProbe(nil, "popup")
+        assert.equals(2, r.auctionID)
+        assert.equals("popup", r.mode)
+        assert.equals("2", table.concat(cancelPort.popups, ","))
+        assert.is_nil(core.ownlist.cancelRequested[2])
+        r = core:cancelProbe(5, "auto")
+        assert.equals(5, r.auctionID)
+        assert.equals("auto", r.mode)
+        assert.equals("5", table.concat(cancelPort.popupAccepts, ","))
+        assert.is_not_nil(core.ownlist.cancelRequested[5])
+        r = core:cancelProbe(nil, "bogus")
+        assert.equals("direct", r.mode)
+        assert.equals("2", table.concat(cancelPort.calls, ","))
+    end)
+
+    it("throttle drops are counted, slow the beats and decay after a clean window", function()
+        core:onAhOpen()
+        local cadence = core:cadence()
+        assert.equals(3, cadence.owned)
+        assert.equals(2, cadence.commodity)
+        core:onThrottleDrop()
+        local s = core:status()
+        assert.equals(1, s.throttle.drops)
+        assert.equals(1, s.throttle.recent)
+        assert.equals(0, s.throttle.age)
+        assert.equals(2, s.throttle.slowdown)
+        cadence = core:cadence()
+        assert.equals(6, cadence.owned)
+        assert.equals(4, cadence.commodity)
+        assert.equals(10, cadence.item)
+        -- the operational notice rides the bus, chat-routed, cooldown-gated
+        assert.equals(1, #notify.dispatched)
+        assert.equals("throttle", notify.dispatched[1].kind)
+        assert.equals("info", notify.dispatched[1].severity)
+        assert.is_true(notify.dispatched[1].routing.chat)
+        assert.is_false(notify.dispatched[1].routing.sound)
+        clock.t = clock.t + 4
+        core:onThrottleDrop()
+        s = core:status()
+        assert.equals(2, s.throttle.drops)
+        assert.equals(2, s.throttle.recent)
+        assert.equals(0, s.throttle.age)
+        assert.equals(4, s.throttle.slowdown)
+        -- second drop inside the 30s cooldown: counted, not re-announced
+        assert.equals(1, #notify.dispatched)
+        -- cap
+        core:onThrottleDrop()
+        core:onThrottleDrop()
+        core:onThrottleDrop()
+        assert.equals(8, core:status().throttle.slowdown)
+        -- clean window: halves back, 20s at a time (owned beat 3s x factor)
+        clock.t = clock.t + 20
+        assert.equals(12, core:cadence().owned)
+        assert.equals(12, core:cadence().owned)
+        clock.t = clock.t + 20
+        assert.equals(6, core:cadence().owned)
+        clock.t = clock.t + 20
+        assert.equals(3, core:cadence().owned)
+        assert.equals(1, core:status().throttle.slowdown)
+        -- the display window forgets old drops
+        clock.t = clock.t + 61
+        assert.equals(0, core:status().throttle.recent)
+        assert.equals(5, core:status().throttle.drops)
+        assert.equals("direct", core:status().cancelMode)
+    end)
+
+    it("event-driven owned refreshes coalesce; beats force a send", function()
+        core:onAhOpen()
+        local sent = owned.refreshes
+        core:refreshOwned(false)
+        assert.equals(sent, owned.refreshes)
+        clock.t = clock.t + 0.6
+        core:onCanceledHint()
+        assert.equals(sent + 1, owned.refreshes)
+        -- the cancel hint right after a cancel rides on that answer
+        seedCancelPlan()
+        sent = owned.refreshes
+        core:cancelUndercut()
+        assert.equals(sent + 1, owned.refreshes)
+        core:onCanceledHint()
+        core:onExpiredHint(3)
+        assert.equals(sent + 1, owned.refreshes)
+        core:beatOwned()
+        assert.equals(sent + 2, owned.refreshes)
+    end)
+
+    it("throttle backoff pauses the item beat too", function()
+        core:onAhOpen()
+        owned.records = {
+            ownedRecord(178228136, 1, 0, { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false }),
+        }
+        core:onOwnedUpdated()
+        core:beatItems()
+        assert.equals(10123, market.refreshed)
+        market.refreshed = nil
+        core:onThrottleDrop()
+        core:beatItems()
+        assert.is_nil(market.refreshed)
+        clock.t = clock.t + 4
+        core:beatItems()
+        assert.equals(10123, market.refreshed)
+    end)
+
+    it("skips stale verdicts while running, honors them while paused", function()
+        seedCancelPlan()
+        clock.t = clock.t + 100
+        local r = core:cancelUndercut()
+        assert.equals(0, r.requested)
+        assert.equals(0, #cancelPort.calls)
+        assert.equals(3, #r.plan.stale)
+        assert.equals(0, r.plan.count)
+        core:pause()
+        r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(1, #cancelPort.calls)
+    end)
+
+    it("refuses while the auction house is closed or without a port", function()
+        seedCancelPlan()
+        core.sessionOpen = false
+        local r = core:cancelUndercut()
+        assert.equals(0, r.requested)
+        assert.equals("auction house closed", r.message)
+        assert.equals(0, #cancelPort.calls)
+        core.sessionOpen = true
+        core.cancelPort = nil
+        r = core:cancelUndercut()
+        assert.equals("cancel port not wired", r.message)
+    end)
+
+    it("a refused cancel flags blocked and stops the batch; success clears it", function()
+        seedCancelPlan()
+        core.settings.cancelBatch = 3
+        cancelPort.refuse = true
+        cancelPort.refuseMessage = "ADDON_ACTION_BLOCKED"
+        local r = core:cancelUndercut()
+        assert.is_true(r.blocked)
+        assert.equals(0, r.requested)
+        assert.equals(1, #cancelPort.calls)
+        assert.equals("ADDON_ACTION_BLOCKED", core:status().cancel.blocked)
+        -- refused lots are not pending: the next click tries them again
+        assert.equals(3, core:status().cancel.count)
+        cancelPort.refuse = false
+        r = core:cancelUndercut()
+        assert.equals(3, r.requested)
+        assert.is_nil(core.cancelBlocked)
+        assert.is_nil(core:status().cancel.blocked)
+    end)
+
+    it("skips lots the client says it cannot cancel", function()
+        seedCancelPlan()
+        core.settings.cancelBatch = 3
+        cancelPort.noCancel[2] = true
+        local r = core:cancelUndercut()
+        assert.equals(2, r.requested)
+        assert.equals("3,1", table.concat(cancelPort.calls, ","))
+        assert.equals(1, r.notCancelable)
+        assert.equals(0, r.remaining)
+    end)
+
+    it("an unconfirmed request flags blocked after the grace window and frees the lot", function()
+        seedCancelPlan()
+        local before = #notify.dispatched
+        core:cancelUndercut()
+        clock.t = clock.t + 3
+        core:onOwnedUpdated()
+        assert.is_nil(core.cancelBlocked)
+        assert.equals(2, core:status().cancel.count)
+        clock.t = clock.t + 6
+        core:onOwnedUpdated()
+        assert.is_not_nil(core.cancelBlocked)
+        assert.is_not_nil(core:status().cancel.blocked)
+        -- pending mark dropped: the lot is plannable again, nothing alerted
+        assert.is_nil(core.ownlist.cancelRequested[2])
+        assert.equals(3, core:status().cancel.count)
+        assert.equals(before, #notify.dispatched)
+    end)
+
+    it("cancelProbe issues one raw cancel for the given or first planned lot", function()
+        seedCancelPlan()
+        local r = core:cancelProbe(nil)
+        assert.equals(2, r.auctionID)
+        assert.is_true(r.ok)
+        assert.is_nil(r.message)
+        assert.is_not_nil(core.ownlist.cancelRequested[2])
+        r = core:cancelProbe(123)
+        assert.equals(123, r.auctionID)
+        assert.equals("2,123", table.concat(cancelPort.calls, ","))
+        assert.equals(2, r.planned)
+        cancelPort.refuse = true
+        cancelPort.refuseMessage = "nope"
+        r = core:cancelProbe(123)
+        assert.is_false(r.ok)
+        assert.equals("nope", r.message)
+    end)
+
+    it("cancelProbe without a plan reports nothing to probe", function()
+        core:onAhOpen()
+        local r = core:cancelProbe(nil)
+        assert.is_nil(r.auctionID)
+        assert.equals(0, #cancelPort.calls)
+        assert.equals("no lot to probe (nothing planned)", r.message)
+    end)
+
+    it("AUCTION_CANCELED confirms the pending lot; the floor still paces the next cancel", function()
+        seedCancelPlan()
+        core:cancelUndercut()
+        assert.equals(1, core:status().cancel.pending)
+        -- the house's push (payload-less on this fork) confirms that lot
+        core:onCanceledHint()
+        assert.is_nil(core.ownlist.cancelRequested[2])
+        assert.is_not_nil(core.ownlist.cancelConfirmed[2])
+        assert.equals(0, core:status().cancel.pending)
+        assert.equals(2, core:status().cancel.count)
+        local r = core:cancelUndercut()
+        assert.equals(0, r.requested)
+        -- both the throttle window the cancel opened and the floor are 2s
+        assert.equals("auction house is throttling - try in 2s", r.message)
+        clock.t = clock.t + 2
+        r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(3, r.lots[1].auctionID)
+        core:onCanceledHint()
+        -- the owned snapshot lands long after the cancel window: both
+        -- closures still classify as quiet cancels, never as sales
+        local before = #notify.dispatched
+        clock.t = clock.t + 20
+        owned.records = { ownedRecord(1, 60, 0) }
+        core:onOwnedUpdated()
+        local canceled = 0
+        for i = before + 1, #notify.dispatched do
+            assert.equals("canceled", notify.dispatched[i].kind)
+            canceled = canceled + 1
+        end
+        assert.equals(2, canceled)
+        -- lot 1 (tied) is still listed and planned
+        assert.equals(1, core:status().cancel.count)
+        assert.equals(0, core:status().cancel.pending)
+    end)
+
+    it("a throttle drop while a cancel is pending shortens the confirmation window", function()
+        seedCancelPlan()
+        core:cancelUndercut()
+        core:onThrottleDrop()
+        clock.t = clock.t + 3
+        core:onOwnedUpdated()
+        assert.equals("cancel dropped by the house throttle - click again", core:status().cancel.blocked)
+        assert.is_nil(core.ownlist.cancelRequested[2])
+        assert.equals(3, core:status().cancel.count)
+    end)
+
+    it("nothing is issued inside the throttle window; beats pause around a cancel", function()
+        seedCancelPlan()
+        core:onThrottleDrop()
+        local r = core:cancelUndercut()
+        assert.equals(0, r.requested)
+        assert.equals("auction house is throttling - try in 3s", r.message)
+        assert.equals(0, #cancelPort.calls)
+        -- VUT's own traffic is counted next to the drops (the AH-open refresh)
+        assert.equals(1, core:status().throttle.recent)
+        assert.equals(1, core:status().throttle.sent)
+        clock.t = clock.t + 3
+        r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        -- cancel + its owned refresh
+        assert.equals(3, core:status().throttle.sent)
+        local queries = #market.commodityQueries
+        core:beatCommodities()
+        assert.equals(queries, #market.commodityQueries)
+        clock.t = clock.t + 2.1
+        core:beatCommodities()
+        assert.equals(queries + 1, #market.commodityQueries)
+        assert.equals(4, core:status().throttle.sent)
     end)
 end)

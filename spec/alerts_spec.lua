@@ -56,6 +56,10 @@ describe("domain alerts", function()
         )
         assert.equals("[Herb] sold out - no active lots", Alerts.text("noactive", "Herb", {}))
         assert.equals("[Herb] back to first in queue", Alerts.text("recovered", "Herb", {}))
+        assert.equals(
+            "[Auction House] throttled VUT - 3 drop(s) in the last minute, scans slowed x4",
+            Alerts.text("throttle", "Auction House", { drops = 3, slowdown = 4 })
+        )
     end)
 
     it("maps severities", function()
@@ -63,5 +67,6 @@ describe("domain alerts", function()
         assert.equals("alert", Alerts.SEVERITY.noactive)
         assert.equals("alert", Alerts.SEVERITY.tied)
         assert.equals("info", Alerts.SEVERITY.sold)
+        assert.equals("info", Alerts.SEVERITY.throttle)
     end)
 end)

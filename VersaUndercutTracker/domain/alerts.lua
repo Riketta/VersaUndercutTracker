@@ -21,6 +21,7 @@ Alerts.SEVERITY = {
     lowqty = "warn",
     noactive = "alert",
     recovered = "info",
+    throttle = "info",
 }
 
 --- Builds the human message for one alert. The item name is wrapped in
@@ -67,6 +68,12 @@ function Alerts.text(kind, name, facts)
         return ("%s sold out - no active lots"):format(name)
     elseif kind == "recovered" then
         return ("%s back to first in queue"):format(name)
+    elseif kind == "throttle" then
+        return ("%s throttled VUT - %d drop(s) in the last minute, scans slowed x%d"):format(
+            name,
+            facts.drops or 0,
+            facts.slowdown or 1
+        )
     end
     return name
 end

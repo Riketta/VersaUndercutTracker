@@ -18,6 +18,7 @@ local function build()
     local itemInfo = V.adapters.ItemInfoAdapter.new()
     local owned = V.adapters.OwnedAdapter.new(itemInfo)
     local market = V.adapters.MarketAdapter.new()
+    local cancel = V.adapters.CancelAdapter.new()
     local bus = V.adapters.NotifierBus.new({
         { name = "chat", adapter = V.adapters.ChatNotifier.new() },
         { name = "sound", adapter = V.adapters.SoundNotifier.new(settings) },
@@ -32,6 +33,7 @@ local function build()
         clock = clock,
         itemInfo = itemInfo,
         persist = persist,
+        cancelPort = cancel,
     })
     local driver = V.adapters.TimerDriver.new()
 
@@ -45,6 +47,14 @@ local function build()
         onSettingsChanged = function()
             driver:restart(core, settings)
         end,
+        -- /vut set cancelkey: the Cancel button owns its CLICK binding.
+        onCancelKeyChanged = function(key, previous)
+            local cancelButton = V.ui and V.ui.CancelButton
+            if not cancelButton then
+                return false, "cancel button unavailable"
+            end
+            return cancelButton.applyKeybinding(key, previous)
+        end,
     })
     V.adapters.SlashAdapter.register(console)
     V.api = console
@@ -57,6 +67,11 @@ local function build()
             local pauseButton = V.ui and V.ui.PauseButton
             if pauseButton then
                 pauseButton.attach(console)
+            end
+            -- Cancel button anchors to the pause button: attach it after.
+            local cancelButton = V.ui and V.ui.CancelButton
+            if cancelButton then
+                cancelButton.attach(console, settings)
             end
             local paint = V.ui and V.ui.UndercutPaint
             if paint then

@@ -17,6 +17,18 @@ describe("slash adapter (pure parsing)", function()
                 calls[#calls + 1] = { "cooldown", kind, seconds }
                 return true, ("cooldown.%s = %s"):format(kind, tostring(seconds))
             end,
+            cancel = function()
+                calls[#calls + 1] = { "cancel" }
+                return true, { "canceled 1 lot(s): [Mace]" }
+            end,
+            cancelList = function()
+                calls[#calls + 1] = { "cancelList" }
+                return true, { "dry line 1", "dry line 2" }
+            end,
+            cancelProbe = function(_, auctionID, mode)
+                calls[#calls + 1] = { "cancelProbe", auctionID, mode }
+                return true, { "probe " .. tostring(auctionID) .. " " .. tostring(mode) }
+            end,
         }
         -- Real busted sandboxes each spec file's environment: bare global
         -- writes stay local and never reach the adapter. Go through _G so
@@ -73,5 +85,27 @@ describe("slash adapter (pure parsing)", function()
         assert.equals("cooldown", calls[1][1])
         assert.equals("tied", calls[1][2])
         assert.equals(120, calls[1][3])
+    end)
+
+    it("routes cancel, cancel list and cancel probe (with optional mode)", function()
+        handler("cancel")
+        handler("cancel list")
+        handler("cancel probe 123")
+        handler("cancel probe")
+        handler("cancel probe auto 123")
+        handler("cancel probe popup")
+        handler("cancel bogus")
+        assert.equals(6, #calls)
+        assert.equals("cancel", calls[1][1])
+        assert.equals("cancelList", calls[2][1])
+        assert.equals("cancelProbe", calls[3][1])
+        assert.equals(123, calls[3][2])
+        assert.equals("direct", calls[3][3])
+        assert.is_nil(calls[4][2])
+        assert.equals("direct", calls[4][3])
+        assert.equals(123, calls[5][2])
+        assert.equals("auto", calls[5][3])
+        assert.is_nil(calls[6][2])
+        assert.equals("popup", calls[6][3])
     end)
 end)

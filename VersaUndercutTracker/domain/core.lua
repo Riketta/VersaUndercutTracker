@@ -11,6 +11,7 @@ local Types = V.domain.Types
 local Queue = V.domain.Queue
 local Alerts = V.domain.Alerts
 local OwnList = V.domain.OwnList
+local Cancel = V.domain.Cancel
 
 --- The core: driven beats + transitions over the outbound ports. The
 --- method set doubles as the ControlPort contract (ports/inbound.lua).
@@ -22,6 +23,7 @@ local OwnList = V.domain.OwnList
 ---@field clock ClockPort
 ---@field itemInfo ItemInfoPort
 ---@field persist PersistencePort|nil
+---@field cancelPort CancelPort|nil
 ---@field ownlist OwnList
 ---@field alerts AlertPolicy
 ---@field sessionOpen boolean
@@ -33,13 +35,49 @@ local OwnList = V.domain.OwnList
 ---@field commodityCursor number
 ---@field itemCursor number
 ---@field itemProbe table
+---@field cancelBlocked table|nil {at: number, message: string}: last refused or unconfirmed cancel
+---@field throttleDrops number AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED count this session
+---@field lastThrottleAt number|nil session-seconds stamp of the last throttle drop
+---@field throttleStamps number[] drop stamps inside the display window
+---@field lastDropAt number|nil restarts the clean window that decays the slowdown
+---@field slowdown number beat multiplier: configured cadence x this (1 = none)
+---@field lastOwnedRefreshAt number|nil coalescing stamp
+---@field lastCancelIssuedAt number|nil pacing floor between issued cancels
+---@field dropSeenSinceCancel boolean a throttle drop landed while a cancel was pending
+---@field sendStamps number[] session-seconds of every message VUT sent (window)
 local Core = {}
 Core.__index = Core
 
 --- Backoff after a throttle drop: skip channel beats for a few seconds.
 local THROTTLE_BACKOFF_SECONDS = 3
+--- Adaptive pacing: every throttle drop DOUBLES the beat cadences (capped),
+--- a clean window halves them back. The fork's effective budget is lower
+--- than the documented 100 searches/min once the UI and co-resident addons
+--- share it (observed: 23 drops in one idle session), and a dropped message
+--- costs more than a slower beat - it is the owned update that would have
+--- confirmed a cancel.
+local SLOWDOWN_MAX = 8
+local SLOWDOWN_CLEAN_SECONDS = 20
+local THROTTLE_WINDOW_SECONDS = 60
+--- Event-driven owned refreshes coalesce into this window: a cancel, its
+--- AUCTION_CANCELED hint and a purchase land within a few hundred ms and
+--- each would spend a message against the shared budget.
+local OWNED_REFRESH_MIN_SECONDS = 0.5
+--- Cancel pacing against the house's rate limit: never issue inside the
+--- post-drop backoff, keep this floor between issued cancels (observed: the
+--- fourth of four ~1s-spaced cancels was silently dropped), and pause the
+--- market beats around each cancel so the confirmation push has room.
+local CANCEL_MIN_INTERVAL = 2
+local CANCEL_PAUSE_SECONDS = 2
+--- AUCTION_CANCELED attribution window: with one request in flight the push
+--- confirms that lot (the fork's payload is not an auctionID).
+local CANCEL_HINT_WINDOW = 10
+--- Confirmation grace before a request counts as never honored; a throttle
+--- drop seen since the request shortens it (the cancel itself was dropped).
+local CANCEL_CONFIRM_SECONDS = 8
+local CANCEL_CONFIRM_AFTER_DROP_SECONDS = 3
 
----@param deps table {settings, ownedPort, marketPort, notify, clock, itemInfo, persist?}
+---@param deps table {settings, ownedPort, marketPort, notify, clock, itemInfo, persist?, cancelPort?}
 ---@return Core
 function Core.new(deps)
     return setmetatable({
@@ -50,6 +88,7 @@ function Core.new(deps)
         clock = deps.clock,
         itemInfo = deps.itemInfo,
         persist = deps.persist,
+        cancelPort = deps.cancelPort,
         ownlist = OwnList.new(),
         alerts = Alerts.new(deps.settings),
         sessionOpen = false,
@@ -61,6 +100,16 @@ function Core.new(deps)
         commodityCursor = 0,
         itemCursor = 0,
         itemProbe = { state = "unknown", at = 0, itemID = nil },
+        cancelBlocked = nil,
+        throttleDrops = 0,
+        lastThrottleAt = nil,
+        throttleStamps = {},
+        lastDropAt = nil,
+        slowdown = 1,
+        lastOwnedRefreshAt = nil,
+        lastCancelIssuedAt = nil,
+        dropSeenSinceCancel = false,
+        sendStamps = {},
     }, Core)
 end
 
@@ -117,13 +166,13 @@ end
 --- the AH-open update stream. If the pre-AH query is refused, the AH-open
 --- refresh is the fallback baseline moment.
 function Core:onStartup()
-    self.ownedPort:refresh()
+    self:refreshOwned(true)
 end
 
 function Core:onAhOpen()
     self.sessionOpen = true
     self.itemProbe = { state = "unknown", at = 0, itemID = nil }
-    self.ownedPort:refresh()
+    self:refreshOwned(true)
 end
 
 function Core:onAhClose()
@@ -131,7 +180,99 @@ function Core:onAhClose()
 end
 
 function Core:onThrottleDrop()
-    self.throttleUntil = self.clock:now() + THROTTLE_BACKOFF_SECONDS
+    local now = self.clock:now()
+    self.throttleUntil = now + THROTTLE_BACKOFF_SECONDS
+    -- Surfaced through status()/the button tooltip: drops around a cancel
+    -- burst mean the confirmation channel (owned updates) starved.
+    self.throttleDrops = (self.throttleDrops or 0) + 1
+    self.lastThrottleAt = now
+    self.lastDropAt = now
+    self.throttleStamps[#self.throttleStamps + 1] = now
+    -- A drop while a cancel awaits the house most likely WAS that cancel.
+    if next(self.ownlist.cancelRequested) then
+        self.dropSeenSinceCancel = true
+    end
+    self.slowdown = math.min(SLOWDOWN_MAX, (self.slowdown or 1) * 2)
+    -- Operational notice through the bus; the per-kind cooldown keeps a
+    -- drop storm to one line.
+    self:dispatch(
+        "throttle",
+        "ah",
+        { drops = self:recentThrottleDrops(now), slowdown = self.slowdown },
+        "Auction House",
+        nil
+    )
+end
+
+--- Drops inside the display window; prunes the stamps it passes.
+---@param now number
+---@return number
+function Core:recentThrottleDrops(now)
+    local keep = {}
+    local recent = 0
+    for _, at in ipairs(self.throttleStamps) do
+        if (now - at) <= THROTTLE_WINDOW_SECONDS then
+            recent = recent + 1
+            keep[#keep + 1] = at
+        end
+    end
+    self.throttleStamps = keep
+    return recent
+end
+
+--- Effective beat cadences for the timer driver: configured x slowdown.
+--- Called before every beat, so the decay check lives here.
+---@return table {owned: number, commodity: number, item: number}
+function Core:cadence()
+    local now = self.clock:now()
+    if self.lastDropAt and (self.slowdown or 1) > 1 and (now - self.lastDropAt) >= SLOWDOWN_CLEAN_SECONDS then
+        self.slowdown = math.max(1, self.slowdown / 2)
+        self.lastDropAt = now
+    end
+    local factor = self.slowdown or 1
+    return {
+        owned = self.settings.ownedPollSeconds * factor,
+        commodity = self.settings.commodityPollSeconds * factor,
+        item = self.settings.itemRotationSeconds * factor,
+    }
+end
+
+--- Counts one message sent to the house (owned/commodity/item queries,
+--- cancels) so status() can show VUT's own rate next to the drop count.
+function Core:recordSend()
+    self.sendStamps[#self.sendStamps + 1] = self.clock:now()
+end
+
+--- Messages VUT sent inside the display window; prunes the stamps it passes.
+---@param now number
+---@return number
+function Core:recentSends(now)
+    local keep = {}
+    local recent = 0
+    for _, at in ipairs(self.sendStamps) do
+        if (now - at) <= THROTTLE_WINDOW_SECONDS then
+            recent = recent + 1
+            keep[#keep + 1] = at
+        end
+    end
+    self.sendStamps = keep
+    return recent
+end
+
+--- Owned refresh with coalescing: event-driven callers (cancel hints,
+--- purchases, expiry hints) within OWNED_REFRESH_MIN_SECONDS of the last
+--- send ride on that answer instead of spending another message. Beats and
+--- explicit actions force a send.
+---@param force boolean|nil
+---@return boolean sent
+function Core:refreshOwned(force)
+    local now = self.clock:now()
+    if not force and self.lastOwnedRefreshAt and (now - self.lastOwnedRefreshAt) < OWNED_REFRESH_MIN_SECONDS then
+        return false
+    end
+    self.lastOwnedRefreshAt = now
+    self:recordSend()
+    return self.ownedPort:refresh() == true
 end
 
 -- ===== owned layer ============================================================
@@ -141,7 +282,7 @@ function Core:beatOwned()
     if not self.sessionOpen or self.paused then
         return
     end
-    self.ownedPort:refresh()
+    self:refreshOwned(true)
 end
 
 --- OWNED_AUCTIONS_UPDATED landed: read + diff + evaluate aggregates.
@@ -213,6 +354,7 @@ function Core:onOwnedUpdated()
         end
     end
     self:evaluateAggregates(closedKeys)
+    self:reconcileCancels(now)
 end
 
 --- Low-quantity and no-active transitions from the per-key aggregate. A key
@@ -272,6 +414,7 @@ function Core:beatCommodities()
     -- Remember WHAT was asked and WHEN: RECEIVED carries no payload on this
     -- fork, so re-verdicting a fresh answer needs the core's own record.
     self.lastCommodityQuery = { itemID = ids[self.commodityCursor], at = now }
+    self:recordSend()
     self.marketPort:queryCommodity(ids[self.commodityCursor])
 end
 
@@ -290,6 +433,10 @@ function Core:beatItems()
     if channel == "off" or channel == "passive" then
         return
     end
+    -- Same budget as the commodity beat: a throttle drop pauses it too.
+    if self.clock:now() < self.throttleUntil then
+        return
+    end
     local _, itemKeys = self:ownedItemSets()
     if #itemKeys == 0 then
         return
@@ -300,9 +447,11 @@ function Core:beatItems()
         local key = itemKeys[self.itemCursor]
         if self.marketPort.hasItemResults and self.marketPort:hasItemResults(key) then
             self.itemProbe = { state = "ok", at = now, itemID = key.itemID }
+            self:recordSend()
             self.marketPort:refreshItem(key)
         elseif self.marketPort.supportsItemClick and self.marketPort:supportsItemClick() then
             self.itemProbe = { state = "seed", at = now, itemID = key.itemID }
+            self:recordSend()
             self.marketPort:clickItemScan(key.itemID)
         end
         return
@@ -422,7 +571,7 @@ end
 -- ===== lifecycle hints (events are hints; the owned diff is the truth) =======
 
 function Core:markCancelRequested(auctionID)
-    self.ownlist:markCancelRequested(auctionID)
+    self.ownlist:markCancelRequested(auctionID, self.clock:now())
     -- The wire argument is not a reliable owned auctionID on this fork - the
     -- window is the primary attribution; the id is a bonus when it matches.
     self.ownlist:openCancelWindow(self.clock:now(), 10)
@@ -433,15 +582,36 @@ function Core:onExpiredHint(auctionID)
         return
     end
     self.ownlist:markExpiredHint(auctionID)
-    self.ownedPort:refresh()
+    self:refreshOwned(false)
 end
 
 function Core:onCanceledHint()
     if self.paused then
         return
     end
-    self.ownlist:openCancelWindow(self.clock:now(), 10)
-    self.ownedPort:refresh()
+    local now = self.clock:now()
+    -- With one request in flight the push confirms THAT lot: free it for
+    -- the next click at once (the owned diff classifies the closure later).
+    self:confirmOldestPendingCancel(now)
+    self.ownlist:openCancelWindow(now, 10)
+    self:refreshOwned(false)
+end
+
+--- AUCTION_CANCELED carries no usable auctionID on this fork: attribute the
+--- push to the oldest unconfirmed request inside the hint window.
+---@param now number
+function Core:confirmOldestPendingCancel(now)
+    local oldestID, oldestAt = nil, nil
+    for auctionID, at in pairs(self.ownlist.cancelRequested) do
+        if type(at) == "number" and (now - at) <= CANCEL_HINT_WINDOW then
+            if not oldestAt or at < oldestAt then
+                oldestID, oldestAt = auctionID, at
+            end
+        end
+    end
+    if oldestID then
+        self.ownlist:markCancelConfirmed(oldestID, now)
+    end
 end
 
 function Core:onCommodityPurchased(itemID, quantity)
@@ -451,7 +621,211 @@ function Core:onCommodityPurchased(itemID, quantity)
     local keyString = Types.keyString({ itemID = itemID, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 })
     self.keyItemIDs[keyString] = itemID
     self:dispatch("sold", keyString, { quantity = quantity }, self:itemLabel(itemID), tostring(quantity))
-    self.ownedPort:refresh()
+    self:refreshOwned(false)
+end
+
+-- ===== cancel port (hardware-driven: see adapters/outbound/ah_cancel.lua) ===
+
+--- The cancel plan for the current state (domain/cancel.lua). Costs are a
+--- client read per lot, looked up only when the caller will show them.
+---@param withCosts boolean|nil
+---@return CancelPlan
+function Core:planCancel(withCosts)
+    local costFn = nil
+    local port = self.cancelPort
+    if withCosts and port and port.cancelCost then
+        costFn = function(auctionID)
+            return port:cancelCost(auctionID)
+        end
+    end
+    return Cancel.plan(self.ownlist:activeLots(), self.verdicts, {
+        now = self.clock:now(),
+        paused = self.paused,
+        maxAge = Cancel.maxAge(self.settings),
+        pending = self.ownlist.cancelRequested,
+        confirming = self.ownlist.cancelConfirmed,
+        cost = costFn,
+    })
+end
+
+--- Cancels up to settings.cancelBatch planned lots, now. MUST run
+--- synchronously inside a hardware event (button OnClick, slash command,
+--- /click macro, CLICK keybind): CancelAuction is hardware-restricted on
+--- this client and a timer hop on the way gets the call blocked. Works while
+--- paused (pause-then-cancel is the manual workflow; verdicts are frozen but
+--- the plan trusts them then).
+---
+--- One request in flight: while a previous cancel awaits the house's
+--- confirmation (the AUCTION_CANCELED push) nothing new is issued - a burst
+--- outruns the confirmation channel (observed in game: nine rapid cancels
+--- sat unconfirmed until the next manual cancel flushed them; the fourth of
+--- four ~1s-spaced cancels was dropped by the throttle). Nothing is issued
+--- inside the post-drop backoff either, and a floor of CANCEL_MIN_INTERVAL
+--- separates issued cancels. Mode "popup" opens Blizzard's dialog and
+--- leaves Accept to the user; "auto" clicks Accept in-stack.
+---@return CancelResult
+function Core:cancelUndercut()
+    local plan = self:planCancel(true)
+    ---@type CancelResult
+    local result = {
+        requested = 0,
+        lots = {},
+        opened = 0,
+        notCancelable = 0,
+        remaining = plan.count,
+        cost = 0,
+        blocked = false,
+        message = nil,
+        plan = plan,
+    }
+    if not self.sessionOpen then
+        result.message = "auction house closed"
+        return result
+    end
+    local port = self.cancelPort
+    if not port then
+        result.message = "cancel port not wired"
+        return result
+    end
+    if plan.pending > 0 then
+        result.message = ("waiting for the house to confirm the last cancel (%d pending)"):format(plan.pending)
+        return result
+    end
+    local now = self.clock:now()
+    if now < self.throttleUntil then
+        result.message = ("auction house is throttling - try in %ds"):format(math.ceil(self.throttleUntil - now))
+        return result
+    end
+    if self.lastCancelIssuedAt and (now - self.lastCancelIssuedAt) < CANCEL_MIN_INTERVAL then
+        result.message = ("wait %ds between cancels"):format(
+            math.ceil(CANCEL_MIN_INTERVAL - (now - self.lastCancelIssuedAt))
+        )
+        return result
+    end
+    local mode = self.settings.cancelMode or "direct"
+    local batch = math.max(1, math.floor((self.settings.cancelBatch or 1) + 0.5))
+    if mode == "popup" then
+        batch = 1
+    end
+    for _, entry in ipairs(plan.lots) do
+        if result.requested + result.opened >= batch then
+            break
+        end
+        if port.canCancel and not port:canCancel(entry.auctionID) then
+            result.notCancelable = result.notCancelable + 1
+        else
+            local ok, err = self:issueCancel(port, entry.auctionID, mode)
+            if not ok then
+                result.blocked = true
+                result.message = err or "refused"
+                self.cancelBlocked = { at = self.clock:now(), message = result.message }
+                break
+            end
+            result.cost = result.cost + (entry.cost or 0)
+            result.lots[#result.lots + 1] = entry
+            if mode == "popup" then
+                -- Blizzard's Accept issues the call; the post-hook marks it.
+                result.opened = result.opened + 1
+            else
+                result.requested = result.requested + 1
+                self.cancelBlocked = nil
+                self:recordSend()
+                self.lastCancelIssuedAt = now
+                self.dropSeenSinceCancel = false
+                -- Mark at once: the post-hook does the same, but not when the
+                -- call never reached the API, and the owned snapshot lags.
+                self:markCancelRequested(entry.auctionID)
+            end
+        end
+    end
+    if result.requested > 0 then
+        -- Room for the confirmation push: the market beats hold off briefly,
+        -- and one owned refresh goes out (we never get here inside a
+        -- throttle window - see above).
+        self.throttleUntil = math.max(self.throttleUntil, now + CANCEL_PAUSE_SECONDS)
+        self:refreshOwned(true)
+    end
+    result.remaining = math.max(0, plan.count - result.requested - result.opened - result.notCancelable)
+    return result
+end
+
+--- Issues one cancel through the configured mode. Only ever called on a
+--- hardware-event stack (see cancelUndercut).
+---@param port CancelPort
+---@param auctionID number
+---@param mode string direct|popup|auto
+---@return boolean ok
+---@return string|nil message
+function Core:issueCancel(port, auctionID, mode)
+    if mode == "popup" then
+        if port.popup then
+            return port:popup(auctionID)
+        end
+        return false, "dialog path unavailable"
+    elseif mode == "auto" then
+        if port.popupAccept then
+            return port:popupAccept(auctionID)
+        end
+        return false, "dialog path unavailable"
+    end
+    return port:cancel(auctionID)
+end
+
+--- Diagnostic: one cancel for the given (or first planned) lot through the
+--- given mode (direct|popup|auto), reported verbatim. Hardware-sensitive
+--- like cancelUndercut - type it in chat.
+---@param auctionID number|nil
+---@param mode string|nil
+---@return table {auctionID: number|nil, ok: boolean, message: string|nil, planned: number, mode: string}
+function Core:cancelProbe(auctionID, mode)
+    local plan = self:planCancel(false)
+    local path = (mode == "popup" or mode == "auto") and mode or "direct"
+    local target = type(auctionID) == "number" and auctionID or nil
+    if not target and plan.lots[1] then
+        target = plan.lots[1].auctionID
+    end
+    if not target then
+        return {
+            auctionID = nil,
+            ok = false,
+            message = "no lot to probe (nothing planned)",
+            planned = plan.count,
+            mode = path,
+        }
+    end
+    local port = self.cancelPort
+    if not port then
+        return { auctionID = target, ok = false, message = "cancel port not wired", planned = plan.count, mode = path }
+    end
+    local ok, err = self:issueCancel(port, target, path)
+    if ok and path ~= "popup" then
+        self:recordSend()
+        self.lastCancelIssuedAt = self.clock:now()
+        self:markCancelRequested(target)
+    end
+    return { auctionID = target, ok = ok, message = err, planned = plan.count, mode = path }
+end
+
+--- Outcome check for issued cancel requests: a lot still ACTIVE this long
+--- after its request was never honored (a hardware/taint block pcall may not
+--- surface, or the throttle dropped the message). Flags the refusal for the
+--- button and drops the pending mark so the next click does not skip the lot
+--- forever.
+---@param now number session clock seconds
+function Core:reconcileCancels(now)
+    local pending = self.ownlist.cancelRequested
+    local dropped = self.dropSeenSinceCancel
+    local limit = dropped and CANCEL_CONFIRM_AFTER_DROP_SECONDS or CANCEL_CONFIRM_SECONDS
+    for auctionID, requestedAt in pairs(pending) do
+        if self.ownlist.active[auctionID] and type(requestedAt) == "number" and (now - requestedAt) >= limit then
+            pending[auctionID] = nil
+            self.cancelBlocked = {
+                at = now,
+                message = dropped and "cancel dropped by the house throttle - click again"
+                    or ("no cancel confirmation %ds after the request"):format(limit),
+            }
+        end
+    end
 end
 
 -- ===== control port (slash / console / future GUI) ===========================
@@ -476,14 +850,15 @@ function Core:resume()
     self.verdicts = {}
     self.keyHadActive = {}
     self.ownlist = OwnList.new()
-    self.ownedPort:refresh()
+    self:refreshOwned(true)
 end
 
 --- Immediate full pass: owned refresh + every commodity once + one item beat.
 function Core:scanNow()
-    self.ownedPort:refresh()
+    self:refreshOwned(true)
     local ids = (self:ownedItemSets())
     for _, itemID in ipairs(ids) do
+        self:recordSend()
         self.marketPort:queryCommodity(itemID)
     end
     self:beatItems()
@@ -537,6 +912,10 @@ function Core:status()
             age = math.max(0, math.floor(now - self.lastCommodityQuery.at + 0.5)),
         }
     end
+    -- Cancel button state: planned lot count (no cost reads), stale keys,
+    -- pending confirmations and the last refusal (display policy is
+    -- domain-side; the button only renders).
+    local cancelPlan = self:planCancel(false)
     return {
         session = self.sessionOpen,
         paused = self.paused,
@@ -549,6 +928,20 @@ function Core:status()
         lastCommodityQuery = lastQuery,
         itemChannel = self.settings.itemChannel,
         itemProbe = self.itemProbe.state,
+        cancel = {
+            count = cancelPlan.count,
+            stale = #cancelPlan.stale,
+            pending = cancelPlan.pending,
+            blocked = self.cancelBlocked and self.cancelBlocked.message or nil,
+        },
+        cancelMode = self.settings.cancelMode,
+        throttle = {
+            drops = self.throttleDrops,
+            recent = self:recentThrottleDrops(now),
+            sent = self:recentSends(now),
+            age = self.lastThrottleAt and math.max(0, math.floor(now - self.lastThrottleAt + 0.5)) or nil,
+            slowdown = self.slowdown,
+        },
     }
 end
 

@@ -69,11 +69,52 @@ AuctiMogger's fork evidence on the same build):
    C_Item.GetItemInfo; cold misses queue a server request and re-resolve on
    ITEM_KEY_ITEM_INFO_RECEIVED (unpaced re-probes are a request flood).
    Own ITEM lots carry the full hyperlink; commodity records do not.
+8. **CancelAuction is hardware-event restricted**: the 1.60.1.70790 dump
+   flags `C_AuctionHouse.CancelAuction` with `HasRestrictions = true` - the
+   same flag as `PostItem`/`PlaceBid`/`StartCommoditiesPurchase` and, across
+   the dump, `SendChatMessage`/`C_Item.DeleteItem`/pings; taint-protected
+   functions (`C_Spell.CastSpell`) carry NO such flag, and neither do the
+   search/query APIs. Blizzard's own path: row select -> `CancelAuctionButton`
+   -> `CANCEL_AUCTION` StaticPopup (cost via `GetCancelCost`) -> Accept ->
+   `CancelAuction`. Consequence: every cancel runs synchronously inside a
+   real click/keypress (Cancel button OnClick, slash command,
+   `/click VUTCancelUndercutButton`, CLICK keybind) - a timer/event hop or
+   `button:Click()` gets `ADDON_ACTION_BLOCKED`. `CanCancelAuction` and
+   `GetCancelCost` are unrestricted reads. TSM's retail cancel thread calls
+   the API without hardware events (retail has no flag); on this client only
+   its named-button + `/click` macro pattern applies. OBSERVED in game
+   (2026-12): nine rapid DIRECT cancels from the button were all accepted
+   (pcall ok, no block) yet stayed unconfirmed - the owned snapshots kept
+   all nine lots - until the next manual Blizzard-UI cancel, which flushed
+   all nine at once. VERIFIED right after (2026-12): a single DIRECT cancel
+   typed as `/vut cancel probe` executes promptly ("Auction canceled." at
+   once), and the POPUP path (Blizzard's dialog, manual Accept) works too;
+   the session showed 23 `AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED` events
+   with the commodity rotation stalled for 16 s, so the nine-lot burst was
+   the house rate-limiting VUT and starving the owned updates that confirm
+   cancels. A second run with one request in flight: three of four cancels
+   executed within ~1 s each ("Auction canceled." after each), the fourth
+   was issued but never honored - 33 drops in that minute - i.e. a cancel
+   can itself be dropped by the throttle. Consequences: the core issues
+   ONE request in flight (holds while any cancel is pending), beats slow
+   down adaptively on drops, nothing is issued inside the post-drop window
+   or within 2 s of the last cancel, the AUCTION_CANCELED push confirms the
+   pending lot (no owned round-trip needed), and `cancelMode` = popup/auto
+   routes through Blizzard's own `CANCEL_AUCTION` dialog (its OnAccept is
+   the same API call) as the diagnostic/fallback path
+   (`/vut cancel probe direct|popup|auto [id]`).
 
-Still to verify in game: `RefreshItemSearchResults` from script for held keys
-(the core probes it once per session - `/vut probe` re-runs); stacked ITEM
-lot `buyoutAmount` total-vs-unit; `COMMODITY_PURCHASED` seller-side payload
-(the ledger already covers sales).
+Still to verify in game: whether the `auto` cancel path (dialog + scripted
+Accept inside one click) executes like the manual Accept; several
+`CancelAuction` calls inside ONE hardware event (`/vut set cancelbatch N`
+then one click - server throttle unknown; whether a blocked cancel surfaces
+as a pcall error - the core also flags unconfirmed requests after 8 s);
+what the fork's effective AH message budget is (drops appear during idle
+scanning at the documented 100/min - the adaptive slowdown finds it); stacked ITEM lot `buyoutAmount`
+total-vs-unit; `COMMODITY_PURCHASED` seller-side payload (the ledger already
+covers sales). VERIFIED 2026-11: `RefreshItemSearchResults` from script
+answers for HELD keys only (the held-results cache is wiped on reload; the
+core picks the path per beat).
 
 ## Structure
 
@@ -84,16 +125,21 @@ VersaUndercutTracker/          the addon folder (full name; TOC title is VUT)
     config.lua                 settings defaults/clamps, untrusted coercion
     ownlist.lua                owned-snapshot diff state machine + ledger
     queue.lua                  match-order verdicts (commodity/item)
+    cancel.lua                 cancel plan: not-first lots -> ordered lots, cost, echo text
     alerts.lua                 severity map, cooldown gate, message text
     core.lua                   orchestration (driven beats, transitions)
   ports/                       @meta contract docs only (inbound/outbound)
-  adapters/outbound/           ah_owned, ah_market, notify_* (chat/sound/
-                              flash/toast/bus), savedvars, clock, item_info
+  adapters/outbound/           ah_owned, ah_market, ah_cancel (pcall wraps of
+                              the hardware-restricted CancelAuction),
+                              notify_* (chat/sound/flash/toast/bus), savedvars,
+                              clock, item_info
   adapters/inbound/           events (sole AH event registrar + cancel
                               post-hook), timer driver, console API, slash
   ui/                         own frames parented into Blizzard chrome
-                              (AH-frame pause button; red summary rows
-                              for undercut items via ScrollUtil callback)
+                              (AH-frame pause + Cancel buttons - the Cancel
+                              button is the hardware-event host for cancels;
+                              red summary rows for undercut items via
+                              ScrollUtil callback)
   bootstrap.lua               composition root (ADDON_LOADED; only place
                               that instantiates adapters and injects ports)
 VUTProbe/                      dev-only dump probe (packaged separately)
@@ -138,6 +184,16 @@ writes only `SetTextColor` on the row's own Text, restoring the captured
 original color; verdict-driven display policy (which states count as
 not-first) lives in the domain (`status().notFirst`).
 
+The ONE write to game state is `C_AuctionHouse.CancelAuction` through the
+CancelPort (`adapters/outbound/ah_cancel.lua`, pcall-wrapped), issued only
+by `Core:cancelUndercut`/`cancelProbe` synchronously from the Cancel button's
+OnClick, a slash command, a `/click` macro or a CLICK keybind - the API is
+hardware-event restricted (wire fact 8). No timer, event handler or
+`button:Click()` ever reaches it; the owned-snapshot diff confirms the
+outcome (`reconcileCancels` flags requests the house never honored). The
+keybinding (`/vut set cancelkey`) is a plain `SetBinding` + `SaveBindings`
+out of combat, targeting our own named frame.
+
 ## Gates (every change, before commit)
 
 ```
@@ -167,16 +223,54 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   count; per-item latency = beat x owned items) against the 100/min cap
   shared with the UI and co-resident addons; the throttle-drop backoff is
   the safety valve.
+- Adaptive pacing: every `AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED` skips
+  channel beats for 3 s AND doubles all three beats (`Core:cadence()` =
+  configured x slowdown, cap x8); a clean window of 20 s halves it back.
+  The timer driver self-reschedules and reads the effective cadence before
+  every beat, so no restart is needed. Drops are counted in
+  `status().throttle` (total, last-minute, VUT's own sends last-minute, age,
+  slowdown) and announced through the bus as the `throttle` kind (chat,
+  30 s cooldown).
+- Event-driven owned refreshes (cancel hints, expiry hints, purchases)
+  coalesce within 0.5 s (`Core:refreshOwned(false)`); beats and explicit
+  actions force a send.
 - The `/run VUT.*` machine API and `/vut` slash share the console adapter;
   every settings write goes through `Config.coerce` on a candidate copy,
-  mutates the shared table in place, persists, then restarts timers.
+  mutates the shared table in place, persists, then restarts timers. Known
+  keys come from `Config.SETTABLE` (nil-defaulted fields such as
+  `cancelKey`/`soundFile` are settings too) and the coerced field is assigned
+  explicitly so a value coerced back to nil clears in place.
 - Pause (slash or AH-frame button) is a FULL monitoring freeze: no beats, no
   owned ingestion, no verdicts, no alerts. Resume re-baselines silently
   (fresh own-list baseline, no pending noactive keys, no stale verdicts or
   market stamps) so cancel/repost churn during the pause never replays as
   alerts; resuming while running is a no-op.
+- Cancel button (`VUTCancelUndercutButton`, left of the pause toggle):
+  `Core:cancelUndercut` cancels up to `cancelBatch` (default 1) planned lots
+  per hardware event - every active lot of each UNDERCUT/TIED key (the
+  `notFirst` policy; commodity lots resolve to the bare market-key verdict),
+  deepest undercut first. ONE request in flight: while any cancel awaits the
+  house's confirmation the next click holds - the AUCTION_CANCELED push
+  confirms the pending lot (one candidate, payload-less on this fork), so a
+  click cadence of ~2 s works; nothing is issued inside the 3 s post-drop
+  window or within 2 s of the last issued cancel, and a drop seen while a
+  cancel is pending shortens the confirmation grace from 8 s to 3 s
+  ("cancel dropped by the house throttle - click again"). Market beats pause
+  2 s around each cancel. `cancelMode` picks the path:
+  `direct` calls the API from the button's OnClick; `popup` opens Blizzard's
+  `CANCEL_AUCTION` dialog and the user clicks Accept; `auto` opens it and
+  clicks Accept inside the same OnClick - all three keep the restricted
+  call on a hardware-event stack. Verdicts older than `Cancel.maxAge`
+  (8 item rotations, min 30 s) are skipped with a stale hint unless paused;
+  lots the client refuses (`CanCancelAuction` false) are counted, not
+  issued. A refused call flags `blocked` (button label + `/vut cancel probe`)
+  and the next confirmed cancel clears it; outcome feedback is a direct chat
+  echo, not an alert (the owned diff still classifies the closure as a quiet
+  `canceled` event). Throttle drops (`AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED`)
+  are counted in `status().throttle` and shown while recent.
 - Alert kinds: undercut, tied, sold, expired, canceled, lowqty, noactive,
-  recovered. Market alerts are transition-only plus worsening (a deeper
+  recovered, throttle (operational: the house rate-limited VUT and the
+  beats slowed - chat only, 30 s cooldown). Market alerts are transition-only plus worsening (a deeper
   undercut or more units/listings ahead of an existing tie re-alerts,
   cooldown-gated; improvements stay quiet); reaching FIRST (or losing own
   rows) ends the cycle and clears that key's undercut/tied cooldown stamps,

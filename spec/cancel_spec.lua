@@ -1,0 +1,339 @@
+require("VersaUndercutTracker.domain.types")
+require("VersaUndercutTracker.domain.config")
+local Cancel = require("VersaUndercutTracker.domain.cancel")
+
+local function lot(id, itemID, quantity, unit, itemLevel)
+    return {
+        auctionID = id,
+        keyString = ("i:%d:%d:0:0"):format(itemID, itemLevel or 0),
+        itemID = itemID,
+        quantity = quantity,
+        unitPrice = unit,
+    }
+end
+
+local function label(itemID)
+    if itemID == 852 then
+        return "Mace"
+    end
+    return "Fish" .. itemID
+end
+
+-- 13935 tied (3 units ahead), 852 undercut by 1s, 13932 first
+local VERDICTS = {
+    ["i:13935:0:0:0"] = { state = "TIED", at = 100, unitsAhead = 3, ownMin = 954 },
+    ["i:852:14:0:0"] = { state = "UNDERCUT", at = 100, by = 100, ownMin = 2000 },
+    ["i:13932:0:0:0"] = { state = "FIRST", at = 100 },
+}
+
+local LOTS = {
+    lot(1, 13935, 40, 954),
+    lot(2, 13935, 40, 955),
+    lot(3, 852, 1, 2000, 14),
+    lot(4, 13932, 20, 445),
+    lot(5, 999, 1, 1),
+}
+
+local function opts(extra)
+    local o = { now = 105, maxAge = 30 }
+    for k, v in pairs(extra or {}) do
+        o[k] = v
+    end
+    return o
+end
+
+local function ids(plan)
+    local out = {}
+    for _, entry in ipairs(plan.lots) do
+        out[#out + 1] = entry.auctionID
+    end
+    return out
+end
+
+describe("domain cancel plan", function()
+    it("plans every lot of undercut and tied keys, none of first/gone keys", function()
+        local plan = Cancel.plan(LOTS, VERDICTS, opts())
+        assert.equals(3, plan.count)
+        -- undercut first, then the tie's lots by auctionID
+        assert.equals("3", tostring(ids(plan)[1]))
+        assert.equals("3,1,2", table.concat(ids(plan), ","))
+        assert.is_nil(plan.cost)
+        assert.equals(0, plan.pending)
+        assert.equals(0, #plan.stale)
+    end)
+
+    it("orders deepest undercut first, then the tie with more units ahead", function()
+        local verdicts = {
+            ["i:852:14:0:0"] = { state = "UNDERCUT", at = 100, by = 100 },
+            ["i:853:0:0:0"] = { state = "UNDERCUT", at = 100, by = 500 },
+            ["i:13935:0:0:0"] = { state = "TIED", at = 100, unitsAhead = 61 },
+            ["i:13936:0:0:0"] = { state = "TIED", at = 100, unitsAhead = 10 },
+        }
+        local lots = {
+            lot(1, 13935, 40, 954),
+            lot(2, 852, 1, 2000, 14),
+            lot(3, 13936, 40, 954),
+            lot(4, 853, 1, 500),
+        }
+        local plan = Cancel.plan(lots, verdicts, opts())
+        assert.equals("4,2,1,3", table.concat(ids(plan), ","))
+    end)
+
+    it("leaves pending lots out and counts them", function()
+        local plan = Cancel.plan(LOTS, VERDICTS, opts({ pending = { [1] = 99, [3] = 99 } }))
+        assert.equals(1, plan.count)
+        assert.equals("2", table.concat(ids(plan), ","))
+        assert.equals(2, plan.pending)
+        assert.equals(0, plan.confirming)
+        -- lots the house already confirmed stay out of the plan too, but
+        -- they do not block the next click (only unconfirmed ones do)
+        plan = Cancel.plan(LOTS, VERDICTS, opts({ confirming = { [3] = 99 } }))
+        assert.equals(2, plan.count)
+        assert.equals("1,2", table.concat(ids(plan), ","))
+        assert.equals(0, plan.pending)
+        assert.equals(1, plan.confirming)
+        assert.equals("1 lot(s) canceled, awaiting the auction list", Cancel.describe(plan, label)[2])
+    end)
+
+    it("skips stale verdicts while running and honors them while paused", function()
+        local stale = Cancel.plan(LOTS, VERDICTS, opts({ now = 200 }))
+        assert.equals(0, stale.count)
+        assert.equals("i:13935:0:0:0,i:852:14:0:0", table.concat(stale.stale, ","))
+        local paused = Cancel.plan(LOTS, VERDICTS, opts({ now = 200, paused = true }))
+        assert.equals(3, paused.count)
+        assert.equals(0, #paused.stale)
+        -- exactly at the bound is still fresh
+        local edge = Cancel.plan(LOTS, VERDICTS, opts({ now = 130 }))
+        assert.equals(3, edge.count)
+    end)
+
+    it("sums the cost lookup when given, stays nil otherwise", function()
+        local plan = Cancel.plan(
+            LOTS,
+            VERDICTS,
+            opts({
+                cost = function(auctionID)
+                    if auctionID == 1 then
+                        return nil
+                    end
+                    return 50
+                end,
+            })
+        )
+        assert.equals(100, plan.cost)
+        assert.equals(50, plan.lots[1].cost)
+        -- the lookup may not know a lot: nil, not zero
+        assert.is_nil(plan.lots[2].cost)
+    end)
+
+    it("maxAge scales with the item rotation, floor 30s", function()
+        assert.equals(40, Cancel.maxAge({ itemRotationSeconds = 5 }))
+        assert.equals(80, Cancel.maxAge({ itemRotationSeconds = 10 }))
+        -- the floor binds for fast rotations; a missing rotation means default
+        assert.equals(30, Cancel.maxAge({ itemRotationSeconds = 1 }))
+        assert.equals(40, Cancel.maxAge({}))
+    end)
+
+    it("resolves commodity lots to the bare market key (owned rows carry the real ilvl)", function()
+        local lots = {
+            lot(1, 13935, 40, 954, 55),
+            lot(2, 852, 1, 2000, 14),
+        }
+        local verdicts = {
+            ["i:13935:0:0:0"] = { state = "TIED", at = 100, unitsAhead = 3 },
+            ["i:852:14:0:0"] = { state = "UNDERCUT", at = 100, by = 100 },
+        }
+        local plan = Cancel.plan(lots, verdicts, opts())
+        assert.equals("2,1", table.concat(ids(plan), ","))
+        assert.equals("TIED", plan.lots[2].state)
+        local stale = Cancel.plan(lots, verdicts, opts({ now = 200 }))
+        assert.equals("i:13935:0:0:0,i:852:14:0:0", table.concat(stale.stale, ","))
+    end)
+
+    it("groups per key keeping plan order", function()
+        local groups = Cancel.group(Cancel.plan(LOTS, VERDICTS, opts()))
+        assert.equals(2, #groups)
+        assert.equals("i:852:14:0:0", groups[1].keyString)
+        assert.equals("UNDERCUT", groups[1].state)
+        assert.equals(1, groups[1].lots)
+        assert.equals("i:13935:0:0:0", groups[2].keyString)
+        assert.equals(2, groups[2].lots)
+        assert.equals(80, groups[2].quantity)
+        assert.equals(954, groups[2].unitMin)
+        assert.equals("1,2", table.concat(groups[2].ids, ","))
+    end)
+
+    it("words group lines per verdict shape", function()
+        local plan = Cancel.plan(LOTS, VERDICTS, opts())
+        local groups = Cancel.group(plan)
+        assert.equals("[Mace] 1 lot(s), 1 unit(s) @ 20s - undercut by 1s", Cancel.groupLine(groups[1], "Mace", false))
+        assert.equals(
+            "[Fish13935] 2 lot(s), 80 unit(s) @ 9s 54c - tied, 3 unit(s) ahead #1,#2",
+            Cancel.groupLine(groups[2], "Fish13935", true)
+        )
+        local itemTie = {
+            keyString = "k",
+            itemID = 852,
+            lots = 1,
+            quantity = 1,
+            unitMin = nil,
+            state = "TIED",
+            rowsAhead = 2,
+            ids = { 9 },
+        }
+        assert.equals("[Mace] 1 lot(s), 1 unit(s) - tied, 2 listing(s) ahead", Cancel.groupLine(itemTie, "Mace", false))
+    end)
+
+    it("describes the plan, stale hints and cost; empty plan says so", function()
+        local lines = Cancel.describe(
+            Cancel.plan(
+                LOTS,
+                VERDICTS,
+                opts({
+                    cost = function()
+                        return 25
+                    end,
+                })
+            ),
+            label
+        )
+        assert.equals("[Mace] 1 lot(s), 1 unit(s) @ 20s - undercut by 1s, cancel cost 25c #3", lines[1])
+        assert.equals(
+            "[Fish13935] 2 lot(s), 80 unit(s) @ 9s 54c - tied, 3 unit(s) ahead, cancel cost 50c #1,#2",
+            lines[2]
+        )
+        assert.equals("cancel cost: 75c", lines[3])
+        local stale = Cancel.describe(Cancel.plan(LOTS, VERDICTS, opts({ now = 200 })), label)
+        assert.equals(2, #stale)
+        assert.equals("[Fish13935] skipped: stale verdict - /vut scan or open the Auctions tab", stale[1])
+        local empty = Cancel.describe(Cancel.plan({}, {}, opts()), label)
+        assert.equals(1, #empty)
+        assert.equals("nothing to cancel - every own lot is first in queue", empty[1])
+    end)
+
+    it("echoes a batch with item names once, cost and remaining", function()
+        local plan = Cancel.plan(
+            LOTS,
+            VERDICTS,
+            opts({
+                cost = function()
+                    return 50
+                end,
+            })
+        )
+        local lines = Cancel.echo({
+            requested = 2,
+            opened = 0,
+            lots = { plan.lots[1], plan.lots[2] },
+            notCancelable = 0,
+            remaining = 1,
+            cost = 100,
+            blocked = false,
+            message = nil,
+            plan = plan,
+        }, label)
+        assert.equals(1, #lines)
+        assert.equals("canceled 2 lot(s): [Mace], [Fish13935] (cost 1s) - 1 left", lines[1])
+        local sameKey = Cancel.echo({
+            requested = 2,
+            opened = 0,
+            lots = { plan.lots[2], plan.lots[3] },
+            notCancelable = 0,
+            remaining = 1,
+            cost = 0,
+            blocked = false,
+            message = nil,
+            plan = plan,
+        }, label)
+        assert.equals("canceled 2 lot(s): [Fish13935] - 1 left", sameKey[1])
+    end)
+
+    it("echoes refusals, skip notes and dry lines", function()
+        local plan = Cancel.plan(LOTS, VERDICTS, opts())
+        local blocked = Cancel.echo({
+            requested = 0,
+            opened = 0,
+            lots = {},
+            notCancelable = 0,
+            remaining = 3,
+            cost = 0,
+            blocked = true,
+            message = "ADDON_ACTION_BLOCKED",
+            plan = plan,
+        }, label)
+        assert.equals("cancel refused: ADDON_ACTION_BLOCKED - type /vut cancel probe in chat", blocked[1])
+        local skipped = Cancel.echo({
+            requested = 1,
+            opened = 0,
+            lots = { plan.lots[1] },
+            notCancelable = 1,
+            remaining = 1,
+            cost = 0,
+            blocked = false,
+            message = nil,
+            plan = plan,
+        }, label)
+        assert.equals("canceled 1 lot(s): [Mace] - 1 left", skipped[1])
+        assert.equals("1 lot(s) skipped: not cancelable (bid received?)", skipped[2])
+        local closed = Cancel.echo({
+            requested = 0,
+            opened = 0,
+            lots = {},
+            notCancelable = 0,
+            remaining = 0,
+            cost = 0,
+            blocked = false,
+            message = "auction house closed",
+            plan = plan,
+        }, label)
+        assert.equals("cancel skipped: auction house closed", closed[1])
+        local nothing = Cancel.echo({
+            requested = 0,
+            opened = 0,
+            lots = {},
+            notCancelable = 0,
+            remaining = 0,
+            cost = 0,
+            blocked = false,
+            message = nil,
+            plan = Cancel.plan({}, {}, opts()),
+        }, label)
+        assert.equals("nothing to cancel - every own lot is first in queue", nothing[1])
+    end)
+
+    it("echoes the dialog path and the one-in-flight hold", function()
+        local plan = Cancel.plan(
+            LOTS,
+            VERDICTS,
+            opts({
+                cost = function()
+                    return 25
+                end,
+            })
+        )
+        local opened = Cancel.echo({
+            requested = 0,
+            opened = 1,
+            lots = { plan.lots[1] },
+            notCancelable = 0,
+            remaining = 2,
+            cost = 25,
+            blocked = false,
+            message = nil,
+            plan = plan,
+        }, label)
+        assert.equals("cancel dialog opened for [Mace] (cost 25c) - click Accept", opened[1])
+        local held = Cancel.echo({
+            requested = 0,
+            opened = 0,
+            lots = {},
+            notCancelable = 0,
+            remaining = 3,
+            cost = 0,
+            blocked = false,
+            message = "waiting for the house to confirm the last cancel (9 pending)",
+            plan = plan,
+        }, label)
+        assert.equals("cancel skipped: waiting for the house to confirm the last cancel (9 pending)", held[1])
+    end)
+end)

@@ -10,7 +10,18 @@ local Config = V.domain.Config
 local Slash = {}
 
 local function reply(text)
-    print("|cff33ccffVUT|r " .. text)
+    local console = V.adapters and V.adapters.ConsoleAdapter
+    if console and console.echo then
+        console.echo(text)
+    else
+        print("|cff33ccffVUT|r " .. text)
+    end
+end
+
+local function replyAll(lines)
+    for _, line in ipairs(lines) do
+        reply(line)
+    end
 end
 
 local function parseValue(text)
@@ -28,7 +39,12 @@ local function help()
     reply("  scan                         refresh owned + poll every commodity now")
     reply("  pause | resume               stop/resume monitoring beats")
     reply("  probe                        re-run the item refresh gate probe")
+    reply("  cancel                        cancel undercut/tied lots, one batch per call")
+    reply("  cancel list                   dry run: what would be canceled + cost")
+    reply("  cancel probe [mode] [id]      raw cancel probe: direct|popup|auto (type it; diagnostics)")
     reply("  set <key> <value>            owned|commodity|rotation|lowpct|sound|soundfile|flash|toast|items")
+    reply("                                cancelbatch (lots per click) | cancelkey (key; off clears)")
+    reply("                                cancelmode direct|popup|auto (how the button reaches the call)")
     reply("  cooldown <kind> <seconds>    per-kind alert cooldown")
     reply("  channel <kind> <ch> on|off   ch: chat|sound|flash|toast")
     reply("  test <kind>                  dispatch a test alert through the bus")
@@ -47,6 +63,19 @@ local function status(console)
         )
     )
     reply(("items: channel=%s probe=%s"):format(s.itemChannel, s.itemProbe))
+    if s.cancelMode then
+        local extra = ""
+        if s.throttle and s.throttle.drops > 0 then
+            extra = (", throttle drops=%d (%d in the last minute, VUT sent %d, last %ss ago), scans slowed x%d"):format(
+                s.throttle.drops,
+                s.throttle.recent or 0,
+                s.throttle.sent or 0,
+                tostring(s.throttle.age),
+                s.throttle.slowdown or 1
+            )
+        end
+        reply(("cancel: mode=%s planned=%d pending=%d%s"):format(s.cancelMode, s.cancel.count, s.cancel.pending, extra))
+    end
     if s.lastCommodityQuery then
         reply(("last commodity query: #%d (%ds ago)"):format(s.lastCommodityQuery.itemID, s.lastCommodityQuery.age))
     end
@@ -84,6 +113,21 @@ function Slash.register(console)
             reply((select(2, console:resume())))
         elseif cmd == "probe" then
             reply((select(2, console:probe())))
+        elseif cmd == "cancel" then
+            if a == "" then
+                replyAll((select(2, console:cancel())))
+            elseif a == "list" then
+                replyAll((select(2, console:cancelList())))
+            elseif a == "probe" then
+                -- probe [direct|popup|auto] <id>
+                local mode, rest = b:match("^(%S*)%s*(.*)$")
+                if mode ~= "direct" and mode ~= "popup" and mode ~= "auto" then
+                    mode, rest = "direct", b
+                end
+                replyAll((select(2, console:cancelProbe(tonumber(rest), mode))))
+            else
+                reply("usage: cancel [list | probe [direct|popup|auto] <auctionID>]")
+            end
         elseif cmd == "set" then
             if a == "" or b == "" then
                 reply("usage: set <key> <value>")

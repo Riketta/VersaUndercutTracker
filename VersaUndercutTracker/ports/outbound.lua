@@ -26,6 +26,7 @@
 ---@field queryCommodity fun(self: any, itemID: number): boolean
 ---@field readCommodityRows fun(self: any, itemID: number): MarketRow[]
 ---@field refreshItem fun(self: any, itemKey: table): boolean attempt RefreshItemSearchResults (probe-gated)
+---@field hasItemResults fun(self: any, itemKey: table): boolean true while the client holds search results for this key
 ---@field readItemRows fun(self: any, itemKey: table): ItemRow[]
 ---@field supportsItemClick (fun(self: any): boolean)|nil
 ---@field clickItemScan (fun(self: any, itemID: number): boolean, string|nil)|nil click the Auctions summary row for this itemID
@@ -34,6 +35,19 @@
 --- alert.routing. Channel adapters render; they never re-decide routing.
 ---@class NotifierPort
 ---@field dispatch fun(self: any, alert: AlertEvent)
+
+--- Own-auction cancellation. C_AuctionHouse.CancelAuction is HARDWARE-EVENT
+--- restricted on this client (dump: HasRestrictions = true - the PostItem/
+--- PlaceBid family): cancel() must run synchronously inside a real click or
+--- keypress handler (button OnClick, slash command, /click macro, CLICK
+--- keybind) - never from a timer, an event handler or button:Click(). The
+--- core confirms the outcome through the owned-snapshot diff.
+---@class CancelPort
+---@field cancel fun(self: any, auctionID: number): boolean, string|nil true when the call did not throw; message = the client's refusal
+---@field cancelCost fun(self: any, auctionID: number): number|nil cancel cost in copper
+---@field canCancel fun(self: any, auctionID: number): boolean false once the client refuses cancels for the lot (bid)
+---@field popup fun(self: any, auctionID: number): boolean, string|nil open Blizzard's CANCEL_AUCTION dialog; the user clicks Accept
+---@field popupAccept fun(self: any, auctionID: number): boolean, string|nil dialog + scripted Accept, inside the same hardware event
 
 --- Session clock (GetTime-based).
 ---@class ClockPort

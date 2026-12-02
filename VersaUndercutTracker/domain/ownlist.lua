@@ -13,7 +13,8 @@ V.domain = V.domain or {}
 ---@field active table<number, OwnLot> auctionID -> last active record
 ---@field baselines table<number, number> auctionID -> first-seen quantity
 ---@field ledgerSeen table<string, boolean> auctionID:qty:gold signatures
----@field cancelRequested table<number, boolean>
+---@field cancelRequested table<number, number> auctionID -> session-seconds stamp of the request (any number is truthy to the classifier)
+---@field cancelConfirmed table<number, number> auctionID -> stamp; the house honored the request (AUCTION_CANCELED) and the owned snapshot has not landed yet
 ---@field expiredHints table<number, boolean>
 ---@field cancelWindowUntil number session-seconds stamp: closures and new
 ---ledger rows inside the window are cancel-attributed (the fork's cancel
@@ -34,20 +35,36 @@ function OwnList.new()
         active = {}, ---@type table<number, OwnLot> auctionID -> last active record
         baselines = {}, ---@type table<number, number> auctionID -> first-seen quantity
         ledgerSeen = {}, ---@type table<string, number> signature -> rows accounted
-        cancelRequested = {}, ---@type table<number, boolean>
+        cancelRequested = {}, ---@type table<number, number>
+        cancelConfirmed = {}, ---@type table<number, number>
         expiredHints = {}, ---@type table<number, boolean>
         cancelWindowUntil = 0,
         baselined = false,
     }, OwnList)
 end
 
---- The user (or a future cancel port) requested cancellation of this auction.
+--- The user (or the cancel port) requested cancellation of this auction.
 --- The argument may NOT be an owned auctionID on this fork (the cancel wire
 --- payloads are garbage) - openCancelWindow is the robust attribution.
+--- The stamp lets the core flag requests the owned snapshot never confirmed.
 ---@param auctionID number
-function OwnList:markCancelRequested(auctionID)
+---@param now number|nil session clock seconds
+function OwnList:markCancelRequested(auctionID, now)
     if type(auctionID) == "number" then
-        self.cancelRequested[auctionID] = true
+        self.cancelRequested[auctionID] = type(now) == "number" and now or 0
+    end
+end
+
+--- The house honored a cancel request (the AUCTION_CANCELED push). Moves
+--- the lot from "awaiting the house" to "awaiting the snapshot": the
+--- closure still classifies as canceled, the cancel plan still excludes
+--- it, and the next request may be issued.
+---@param auctionID number
+---@param now number|nil session clock seconds
+function OwnList:markCancelConfirmed(auctionID, now)
+    if type(auctionID) == "number" and self.cancelRequested[auctionID] then
+        self.cancelRequested[auctionID] = nil
+        self.cancelConfirmed[auctionID] = type(now) == "number" and now or 0
     end
 end
 
@@ -98,6 +115,7 @@ function OwnList:ingest(records, now)
                 self.baselines[rec.auctionID] = rec.quantity
                 self.active[rec.auctionID] = rec
                 self.cancelRequested[rec.auctionID] = nil
+                self.cancelConfirmed[rec.auctionID] = nil
                 self.expiredHints[rec.auctionID] = nil
                 events[#events + 1] = { type = "created", lot = rec }
             end
@@ -136,7 +154,7 @@ function OwnList:ingest(records, now)
         if not seenActive[auctionID] then
             self.active[auctionID] = nil
             local reason = "sold"
-            if self.cancelRequested[auctionID] or inCancelWindow then
+            if self.cancelRequested[auctionID] or self.cancelConfirmed[auctionID] or inCancelWindow then
                 reason = "canceled"
             elseif self.expiredHints[auctionID] then
                 reason = "expired"
@@ -148,6 +166,7 @@ function OwnList:ingest(records, now)
                 reason = "expired"
             end
             self.cancelRequested[auctionID] = nil
+            self.cancelConfirmed[auctionID] = nil
             self.expiredHints[auctionID] = nil
             events[#events + 1] = { type = "closed", lot = lot, reason = reason }
         end

@@ -23,12 +23,30 @@ and toast channels.
   summary-click rotation is an explicit opt-in).
 - **Alerts** are transition-only: entering a bad state alerts once (with a
   per-kind cooldown); recovering to first-in-queue gets a quiet notice.
+- **Adaptive pacing**: the auction house rate-limits messages shared with
+  the Blizzard UI and other addons. Every throttle drop skips channel beats
+  for 3 s and doubles all poll cadences (cap x8); 20 s without drops halves
+  them back. Drops are announced in chat (`[Auction House] throttled VUT -
+  N drop(s) in the last minute, scans slowed xM`; `/vut channel throttle.chat
+  off` silences) and shown in `/vut status`.
+- **Cancel button** (left of the pause toggle in the auction house title
+  strip): cancels every own lot that is not first in queue - undercut or
+  tied - without the per-lot Blizzard dialog, all lots per item, deepest
+  undercut first. `CancelAuction` is hardware-event restricted on this
+  client, so the call runs inside the button's own OnClick: one click (or a
+  keypress bound to `/click VUTCancelUndercutButton`) cancels one batch.
+  One request is in flight at a time: the next click holds until the house
+  confirms the previous one (~2 s per lot). Nothing is issued while the
+  house is throttling; a cancel the throttle dropped is reported as
+  "cancel dropped by the house throttle - click again".
+  `cancelmode popup`/`auto` route through Blizzard's own cancel dialog
+  instead of the direct API call.
 
 ## Quick start
 
 1. Copy `VersaUndercutTracker/` into `Interface/AddOns`, enable, reload.
 2. Open the auction house - monitoring runs only while it is open.
-3. `/vut help` - status, manual scan, pause, settings, test alerts.
+3. `/vut help` - status, manual scan, pause, cancel, settings, test alerts.
 
 ## Commands
 
@@ -37,11 +55,17 @@ and toast channels.
 /vut scan                        refresh owned + poll every commodity now
 /vut pause | resume
 /vut probe                       re-run the item refresh gate probe
+/vut cancel                      cancel undercut/tied lots (one batch per call)
+/vut cancel list                 dry run: what would be canceled + cost
+/vut cancel probe [mode] [id]    raw cancel probe: direct|popup|auto (type it)
 /vut set owned 10                owned poll seconds (5..120)
 /vut set commodity 8             per-item commodity beat (5..300)
 /vut set rotation 30             item beat (10..600)
 /vut set lowpct 25               low-quantity % threshold (0 = off)
 /vut set items auto|passive|click|off
+/vut set cancelbatch 1           lots canceled per click (1..10)
+/vut set cancelkey CTRL-F1       bind a key to the Cancel button (off clears)
+/vut set cancelmode direct|popup|auto   how the button reaches the cancel call
 /vut set sound AUCTION_WINDOW_OPEN   SOUNDKIT symbolic name
 /vut set soundfile Interface\\AddOns\\Mine\\ding.mp3   (or empty)
 /vut set flash 1.5               flash seconds

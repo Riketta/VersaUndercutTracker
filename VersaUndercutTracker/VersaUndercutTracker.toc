@@ -10,6 +10,7 @@ domain/types.lua
 domain/config.lua
 domain/ownlist.lua
 domain/queue.lua
+domain/cancel.lua
 domain/alerts.lua
 domain/core.lua
 
@@ -22,6 +23,7 @@ adapters/outbound/clock.lua
 adapters/outbound/item_info.lua
 adapters/outbound/ah_owned.lua
 adapters/outbound/ah_market.lua
+adapters/outbound/ah_cancel.lua
 adapters/outbound/notify_bus.lua
 adapters/outbound/notify_chat.lua
 adapters/outbound/notify_sound.lua
@@ -37,6 +39,7 @@ adapters/inbound/slash.lua
 
 # UI (own frames parented into Blizzard chrome)
 ui/pause_button.lua
+ui/cancel_button.lua
 ui/undercut_paint.lua
 
 # Composition root (must be last)

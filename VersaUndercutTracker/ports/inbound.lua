@@ -31,5 +31,10 @@
 ---@field pause fun(self: any)
 ---@field resume fun(self: any)
 ---@field scanNow fun(self: any)
+---@field cadence fun(self: any): {owned: number, commodity: number, item: number} effective beat seconds (configured x throttle slowdown)
+---@field refreshOwned fun(self: any, force: boolean|nil): boolean owned refresh, event-driven calls coalesced
 ---@field testAlert fun(self: any, kind: string)
 ---@field status fun(self: any): table
+---@field planCancel fun(self: any, withCosts: boolean|nil): CancelPlan the lots a Cancel click would cancel
+---@field cancelUndercut fun(self: any): CancelResult cancels one batch; hardware-event contexts only
+---@field cancelProbe fun(self: any, auctionID: number|nil): table raw cancel probe (diagnostics)

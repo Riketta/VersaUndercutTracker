@@ -92,6 +92,28 @@ describe("domain ownlist", function()
         assert.equals("sold", later[1].reason)
     end)
 
+    it("a confirmed cancel (house push) still classifies the closure as canceled", function()
+        local list = OwnList.new()
+        list:ingest({ lot(1, 60, 0) }, 100)
+        list:markCancelRequested(1, 100)
+        assert.equals(100, list.cancelRequested[1])
+        list:markCancelConfirmed(1, 100.5)
+        -- moved from awaiting-the-house to awaiting-the-snapshot
+        assert.is_nil(list.cancelRequested[1])
+        assert.equals(100.5, list.cancelConfirmed[1])
+        -- the snapshot lands long after the 10s window: still a cancel, not a sale
+        local events = list:ingest({}, 130)
+        assert.equals(1, #events)
+        assert.equals("closed", events[1].type)
+        assert.equals("canceled", events[1].reason)
+        assert.is_nil(list.cancelConfirmed[1])
+        -- confirming an unknown or already-confirmed lot is a no-op
+        list:markCancelConfirmed(1, 131)
+        list:markCancelConfirmed(99, 131)
+        assert.is_nil(list.cancelConfirmed[1])
+        assert.is_nil(list.cancelConfirmed[99])
+    end)
+
     it("marks ledger rows born in the cancel window and suppresses their gold", function()
         local list = OwnList.new()
         list:ingest({}, 50)

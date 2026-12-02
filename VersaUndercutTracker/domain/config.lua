@@ -10,8 +10,38 @@ V.domain = V.domain or {}
 local Config = {}
 
 --- Alert kinds the system knows. Channel routing and cooldowns key on these.
-Config.KINDS = { "undercut", "tied", "sold", "expired", "canceled", "lowqty", "noactive", "recovered" }
+--- "throttle" is operational: the house rate-limited VUT and the beats
+--- slowed down (chat only by default, 30 s cooldown).
+Config.KINDS = { "undercut", "tied", "sold", "expired", "canceled", "lowqty", "noactive", "recovered", "throttle" }
 Config.ITEM_CHANNELS = { auto = true, passive = true, click = true, off = true }
+
+--- Every settings field the console may write. Explicit, because defaults
+--- alone cannot answer this: cancelKey and soundFile default to nil and
+--- vanish from pairs().
+Config.SETTABLE = {
+    ownedPollSeconds = true,
+    commodityPollSeconds = true,
+    itemChannel = true,
+    itemRotationSeconds = true,
+    lowQuantityPct = true,
+    cooldownSeconds = true,
+    channels = true,
+    soundKit = true,
+    soundFile = true,
+    flashSeconds = true,
+    toastSeconds = true,
+    cancelBatch = true,
+    cancelKey = true,
+    cancelMode = true,
+}
+
+--- How the Cancel button reaches C_AuctionHouse.CancelAuction (hardware-event
+--- restricted): "direct" calls the API from the button's OnClick; "popup"
+--- opens Blizzard's CANCEL_AUCTION dialog and the user clicks Accept
+--- (Blizzard's own handler issues the call); "auto" opens the dialog and
+--- clicks Accept from inside the same OnClick. All three run the restricted
+--- call synchronously on a hardware-event stack.
+Config.CANCEL_MODES = { direct = true, popup = true, auto = true }
 
 --- Item competitor-data channel: "auto" = per-key path choice on every beat
 --- (silent script refresh for keys the client already holds; one seeding
@@ -43,6 +73,35 @@ local function channelOf(s, def)
     return def
 end
 
+---@param s any
+---@param def string
+---@return string
+local function cancelModeOf(s, def)
+    if type(s) == "string" then
+        local mode = s:lower():match("^%s*(.-)%s*$")
+        if mode and Config.CANCEL_MODES[mode] then
+            return mode
+        end
+    end
+    return def
+end
+
+--- Key names are the binding system's tokens ("CTRL-SHIFT-F1", "BUTTON4",
+--- "NUMPAD_MINUS"): letters, digits, dash and underscore, nothing else.
+--- Uppercased so the stored name matches what the keybinding UI shows.
+---@param s any
+---@return string|nil
+local function keyNameOf(s)
+    if type(s) ~= "string" then
+        return nil
+    end
+    local name = s:upper()
+    if #name == 0 or #name > 32 or not name:match("^[%w_%-$]+$") then
+        return nil
+    end
+    return name
+end
+
 --- The default channel matrix per kind: chat always; sound/flash for the
 --- states that need pulling eyes back to the screen; toast for everything
 --- except canceled (noise).
@@ -55,6 +114,7 @@ local DEFAULT_CHANNELS = {
     lowqty = { chat = true, sound = true, flash = false, toast = true },
     noactive = { chat = true, sound = true, flash = true, toast = true },
     recovered = { chat = true, sound = false, flash = false, toast = false },
+    throttle = { chat = true, sound = false, flash = false, toast = false },
 }
 
 local DEFAULT_COOLDOWNS = {
@@ -66,6 +126,7 @@ local DEFAULT_COOLDOWNS = {
     lowqty = 600,
     noactive = 600,
     recovered = 0,
+    throttle = 30,
 }
 
 --- A fully-defaulted settings table.
@@ -92,6 +153,11 @@ function Config.defaults()
     ---@field soundFile string|nil custom media path (wins over soundKit when set)
     ---@field flashSeconds number screen-flash duration (0.5..5)
     ---@field toastSeconds number toast lifetime (2..15)
+    ---@field cancelBatch number lots canceled per Cancel click / slash call (1..10);
+    ---one hardware event covers the whole batch - raise only after verifying
+    ---the server accepts several cancels per event
+    ---@field cancelKey string|nil key bound to the Cancel button (CLICK command); nil = none
+    ---@field cancelMode string direct|popup|auto - how the button reaches the restricted call
     -- Cadence budget: the commodity beat costs 60/beat searches per minute
     -- TOTAL (the rotation spends one query per beat whatever the item count);
     -- the wire cap is 100/min SHARED with the Blizzard UI and co-resident
@@ -109,6 +175,9 @@ function Config.defaults()
         soundFile = nil,
         flashSeconds = 1.5,
         toastSeconds = 6,
+        cancelBatch = 1,
+        cancelKey = nil,
+        cancelMode = "direct",
     }
 end
 
@@ -133,6 +202,9 @@ function Config.coerce(untrusted)
     end
     out.flashSeconds = clampNum(untrusted.flashSeconds, 0.5, 5, out.flashSeconds)
     out.toastSeconds = clampNum(untrusted.toastSeconds, 2, 15, out.toastSeconds)
+    out.cancelBatch = math.floor(clampNum(untrusted.cancelBatch, 1, 10, out.cancelBatch) + 0.5)
+    out.cancelKey = keyNameOf(untrusted.cancelKey)
+    out.cancelMode = cancelModeOf(untrusted.cancelMode, out.cancelMode)
     if type(untrusted.cooldownSeconds) == "table" then
         for _, kind in ipairs(Config.KINDS) do
             out.cooldownSeconds[kind] =
