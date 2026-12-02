@@ -141,5 +141,73 @@ function Queue.item(rows)
     return { state = "FIRST", cheapest = cheapest, ownMin = ownMin }
 end
 
+--- Per-lot positions inside one key's rows. Every own row IS one lot: the
+--- queries run with separateOwnerItems=true, so own lots return as individual
+--- rows carrying their real auctionID (Blizzard's own Auctions-tab cancel path
+--- reads it off the same row - AuctionHouseAuctionsFrame.lua). Each lot gets its
+--- own verdict: UNDERCUT when a FOREIGN row is cheaper (by = price - cheapest
+--- foreign), TIED when foreign quantity/listings at the same price sit ABOVE it
+--- in delivered order, FIRST otherwise. Only foreign parts count everywhere -
+--- the seller's own lots are never competition (policy: adding lots to counter
+--- an undercut must not flag the lots behind them, nor a lot priced above a
+--- cheaper own lot), and higher-priced rows above (item display order is not
+--- guaranteed sorted) are not competition either. Consequence: a key whose
+--- best lot is not first has no first lot at all; a FIRST key can still hide
+--- lots that fell behind - exactly the lots the old per-key plan missed.
+---@param rows (MarketRow|ItemRow)[]|nil sanitized rows in delivered order (nil/empty = no positions)
+---@return table<number, table> auctionID -> {state, unitPrice, by?, unitsAhead?, rowsAhead?}
+function Queue.lotPositions(rows)
+    ---@type table<number, table>
+    local out = {}
+    if type(rows) ~= "table" then
+        return out
+    end
+    local function foreignPart(row)
+        local quantity = row.quantity or 0
+        local own = 0
+        if row.isOwn then
+            -- Item rows carry no ownUnits: an own row is one listing, all of
+            -- it the seller's.
+            own = row.ownUnits or quantity
+        end
+        return quantity - own
+    end
+    local foreignMin = nil
+    for _, row in ipairs(rows) do
+        local price = row.unitPrice
+        if price ~= nil and foreignPart(row) > 0 and (foreignMin == nil or price < foreignMin) then
+            foreignMin = price
+        end
+    end
+    for i, row in ipairs(rows) do
+        local price = row.unitPrice
+        if row.isOwn and price ~= nil then
+            ---@type table
+            local pos = { unitPrice = price }
+            if foreignMin ~= nil and foreignMin < price then
+                pos.state = "UNDERCUT"
+                pos.by = price - foreignMin
+            else
+                local unitsAhead, rowsAhead = 0, 0
+                for j = 1, i - 1 do
+                    local above = rows[j]
+                    if above.unitPrice == price then
+                        local foreign = foreignPart(above)
+                        if foreign > 0 then
+                            rowsAhead = rowsAhead + 1
+                            unitsAhead = unitsAhead + foreign
+                        end
+                    end
+                end
+                pos.unitsAhead = unitsAhead
+                pos.rowsAhead = rowsAhead
+                pos.state = unitsAhead > 0 and "TIED" or "FIRST"
+            end
+            out[row.auctionID] = pos
+        end
+    end
+    return out
+end
+
 V.domain.Queue = Queue
 return Queue

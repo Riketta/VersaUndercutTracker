@@ -6,6 +6,7 @@ _G.VUT = V
 V.adapters = V.adapters or {}
 
 local Config = V.domain.Config
+local Types = V.domain.Types
 
 local Slash = {}
 
@@ -39,7 +40,7 @@ local function help()
     reply("  scan                         refresh owned + poll every commodity now")
     reply("  pause | resume               stop/resume monitoring beats")
     reply("  probe                        re-run the item refresh gate probe")
-    reply("  cancel                        cancel undercut/tied lots, one batch per call")
+    reply("  cancel                        cancel the lots that are not first, one batch per call")
     reply("  cancel list                   dry run: what would be canceled + cost")
     reply("  cancel probe [mode] [id]      raw cancel probe: direct|popup|auto (type it; diagnostics)")
     reply("  set <key> <value>            owned|commodity|rotation|lowpct|sound|soundfile|flash|toast|items")
@@ -91,6 +92,28 @@ local function status(console)
     end
     if not any then
         reply("  no verdicts yet (open the auction house)")
+    end
+    -- Per-lot market positions: what the Cancel button acts on.
+    for _, lot in ipairs(s.lots or {}) do
+        local detail = ""
+        if lot.state == "UNDERCUT" then
+            detail = (" by %s"):format(Types.money(lot.by or 0))
+        elseif lot.state == "TIED" then
+            if lot.isCommodity then
+                detail = (" - %d unit(s) ahead"):format(lot.unitsAhead or 0)
+            else
+                detail = (" - %d listing(s) ahead"):format(lot.rowsAhead or 0)
+            end
+        end
+        reply(
+            ("    lot #%d @ %s -> %s%s (%s)"):format(
+                lot.auctionID,
+                Types.money(lot.unitPrice or 0),
+                lot.state,
+                detail,
+                lot.age and (lot.age .. "s ago") or "no scan yet"
+            )
+        )
     end
 end
 

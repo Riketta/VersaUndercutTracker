@@ -52,10 +52,12 @@ describe("ui cancel button (pure helpers)", function()
                     auctionID = 1,
                     keyString = "i:13935:0:0:0",
                     itemID = 13935,
+                    isCommodity = true,
                     quantity = 40,
                     unitPrice = 954,
                     state = "TIED",
                     unitsAhead = 3,
+                    rowsAhead = 1,
                     cost = 25,
                 },
             },
@@ -64,6 +66,7 @@ describe("ui cancel button (pure helpers)", function()
             stale = {},
             pending = 0,
             confirming = 0,
+            unknown = 0,
         }
         local lines = texts(CancelButton.tooltipLines(plan, nil, label, "CTRL-F1"))
         assert.equals("VUT cancel - your lots that are not first in queue", lines[1])
@@ -75,7 +78,8 @@ describe("ui cancel button (pure helpers)", function()
     end)
 
     it("tooltip explains blocked, stale and empty states", function()
-        local empty = { lots = {}, count = 0, cost = 0, stale = { "i:852:14:0:0" }, pending = 0, confirming = 0 }
+        local empty =
+            { lots = {}, count = 0, cost = 0, stale = { "i:852:14:0:0" }, pending = 0, confirming = 0, unknown = 0 }
         local lines = texts(CancelButton.tooltipLines(empty, "no cancel confirmation 8s after the request", label, nil))
         assert.equals("!Last cancel refused: no cancel confirmation 8s after the request", lines[3])
         assert.equals("Nothing to cancel right now.", lines[5])
@@ -83,13 +87,24 @@ describe("ui cancel button (pure helpers)", function()
         assert.equals("Macro: /click VUTCancelUndercutButton   Keybind: /vut set cancelkey CTRL-F1", lines[#lines])
         local waiting = texts(
             CancelButton.tooltipLines(
-                { lots = {}, count = 0, cost = 0, stale = {}, pending = 2, confirming = 0 },
+                { lots = {}, count = 0, cost = 0, stale = {}, pending = 2, confirming = 0, unknown = 0 },
                 nil,
                 label,
                 nil
             )
         )
         assert.equals("Waiting for the auction house to confirm 2 cancel(s)...", waiting[3])
+        -- lots the last market answer did not list: named, never silently skipped
+        lines = texts(
+            CancelButton.tooltipLines(
+                { lots = {}, count = 0, cost = 0, stale = {}, pending = 0, confirming = 0, unknown = 2 },
+                nil,
+                label,
+                nil
+            )
+        )
+        assert.equals("Nothing to cancel right now.", lines[3])
+        assert.equals("!2 lot(s) have no market position yet - /vut scan or wait for the rotation", lines[4])
         -- lots still planned while one is in flight: the plan plus the hold
         local plan = {
             lots = {
@@ -109,6 +124,7 @@ describe("ui cancel button (pure helpers)", function()
             stale = {},
             pending = 0,
             confirming = 0,
+            unknown = 0,
         }
         local mixed = texts(CancelButton.tooltipLines(plan, nil, label, nil, nil, nil, 1))
         assert.equals("[Mace] 1 lot(s), 1 unit(s) @ 20s - undercut by 1s, cancel cost 25c", mixed[3])
@@ -118,7 +134,7 @@ describe("ui cancel button (pure helpers)", function()
     end)
 
     it("tooltip shows non-direct modes and recent throttle drops", function()
-        local empty = { lots = {}, count = 0, cost = 0, stale = {}, pending = 0, confirming = 0 }
+        local empty = { lots = {}, count = 0, cost = 0, stale = {}, pending = 0, confirming = 0, unknown = 0 }
         local lines =
             texts(CancelButton.tooltipLines(empty, nil, label, nil, "popup", "Throttle drops: 3 (last 4s ago)"))
         assert.equals("Mode: popup - through Blizzard's cancel dialog (click Accept)", lines[3])

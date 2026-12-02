@@ -102,6 +102,9 @@ function CancelButton.tooltipLines(plan, blocked, label, key, mode, throttle, in
         local itemID = Cancel.itemIDOf(keyString) or 0
         add("[" .. label(itemID) .. "] skipped: stale verdict - /vut scan or open the Auctions tab")
     end
+    if (plan.unknown or 0) > 0 then
+        add(plan.unknown .. " lot(s) have no market position yet - /vut scan or wait for the rotation", true)
+    end
     if key then
         add("Key: " .. key .. "   Macro: /click " .. CancelButton.NAME)
     else

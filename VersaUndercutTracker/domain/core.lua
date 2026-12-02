@@ -30,6 +30,7 @@ local Cancel = V.domain.Cancel
 ---@field paused boolean
 ---@field throttleUntil number
 ---@field verdicts table<string, table>
+---@field lotPositions table<number, table> auctionID -> market position of the lot (Queue.lotPositions + at/keyString/itemID)
 ---@field keyHadActive table<string, number>
 ---@field keyItemIDs table<string, number>
 ---@field commodityCursor number
@@ -111,6 +112,7 @@ function Core.new(deps)
         paused = false,
         throttleUntil = 0,
         verdicts = {}, ---@type table<string, table> keyString -> last verdict
+        lotPositions = {}, ---@type table<number, table> auctionID -> last market position
         keyHadActive = {}, ---@type table<string, number> keyString -> itemID
         keyItemIDs = {}, ---@type table<string, number> keyString -> itemID (labels)
         commodityCursor = 0,
@@ -323,6 +325,7 @@ function Core:onOwnedUpdated()
         end
     end
     local events = self.ownlist:ingest(records, now)
+    self:pruneLotPositions()
     local closedKeys = {} ---@type table<string, string> keyString -> close reason this cycle
     for _, event in ipairs(events) do
         local lot = event.lot
@@ -500,12 +503,9 @@ function Core:onCommodityRows(itemID)
         return
     end
     local rows = self.marketPort:readCommodityRows(itemID)
-    local verdict = Queue.commodity(rows)
-    self:applyVerdict(
-        Types.keyString({ itemID = itemID, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 }),
-        itemID,
-        verdict
-    )
+    local keyString = Types.keyString({ itemID = itemID, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 })
+    self:applyVerdict(keyString, itemID, Queue.commodity(rows))
+    self:applyLotPositions(rows, keyString, itemID)
 end
 
 --- ITEM_SEARCH_RESULTS_UPDATED(itemKey): read rows, verdict, transitions.
@@ -530,6 +530,48 @@ function Core:onItemRows(itemKey)
     end
     local rows = self.marketPort:readItemRows(itemKey)
     self:applyVerdict(keyString, itemKey.itemID, Queue.item(rows))
+    self:applyLotPositions(rows, keyString, itemKey.itemID)
+end
+
+--- Stores the per-lot market positions of one key, replacing the previous
+--- answer for that key: a lot that dropped out of the rows loses its position
+--- and the cancel plan skips it until the next answer. Stamped on the verdict
+--- clock so the plan's freshness gate applies per lot.
+---@param rows table[] sanitized rows in delivered order
+---@param keyString string market key (bare for commodities, full for items)
+---@param itemID number
+function Core:applyLotPositions(rows, keyString, itemID)
+    local now = self.clock:now()
+    for auctionID, pos in pairs(self.lotPositions) do
+        if pos.keyString == keyString then
+            self.lotPositions[auctionID] = nil
+        end
+    end
+    for auctionID, pos in pairs(Queue.lotPositions(rows)) do
+        pos.at = now
+        pos.keyString = keyString
+        pos.itemID = itemID
+        self.lotPositions[auctionID] = pos
+    end
+end
+
+--- Drops positions of keys the own list no longer holds (lots of a live key
+--- are replaced by applyLotPositions instead, so a lot the owned snapshot
+--- lists late keeps the position its market row already gave it).
+function Core:pruneLotPositions()
+    local live = {}
+    for _, lot in ipairs(self.ownlist:activeLots()) do
+        if lot.isCommodity then
+            live[Types.keyString({ itemID = lot.itemID, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 })] = true
+        else
+            live[lot.keyString] = true
+        end
+    end
+    for auctionID, pos in pairs(self.lotPositions) do
+        if not live[pos.keyString] then
+            self.lotPositions[auctionID] = nil
+        end
+    end
 end
 
 --- Verdict state machine: alerts fire on transitions, and on WORSENING while
@@ -704,7 +746,7 @@ function Core:planCancel(withCosts)
             return port:cancelCost(auctionID)
         end
     end
-    return Cancel.plan(self.ownlist:activeLots(), self.verdicts, {
+    return Cancel.plan(self.ownlist:activeLots(), self.lotPositions, {
         now = self.clock:now(),
         paused = self.paused,
         maxAge = Cancel.maxAge(self.settings),
@@ -934,6 +976,7 @@ function Core:resume()
         self.alerts:resetMarket(keyString)
     end
     self.verdicts = {}
+    self.lotPositions = {}
     self.keyHadActive = {}
     self.ownlist = OwnList.new()
     self:refreshOwned(true)
@@ -991,6 +1034,34 @@ function Core:status()
             notFirst[keyString] = true
         end
     end
+    -- Per-lot positions. A key is not-first when ANY of its lots sits behind
+    -- foreign competition - even when its best lot is first - so the red
+    -- summary rows are exactly what the cancel plan has work for. Both the
+    -- market key and the owned record's key are marked: the painter checks
+    -- the row's full key and its bare form.
+    local lots = {}
+    for _, lot in ipairs(self.ownlist:activeLots()) do
+        local pos = self.lotPositions[lot.auctionID]
+        if pos and (pos.state == "UNDERCUT" or pos.state == "TIED") then
+            notFirst[pos.keyString] = true
+            notFirst[lot.keyString] = true
+        end
+        lots[#lots + 1] = {
+            auctionID = lot.auctionID,
+            itemID = lot.itemID,
+            keyString = lot.keyString,
+            isCommodity = lot.isCommodity == true,
+            state = pos and pos.state or "UNKNOWN",
+            unitPrice = (pos and pos.unitPrice) or lot.unitPrice,
+            by = pos and pos.by or nil,
+            unitsAhead = pos and pos.unitsAhead or nil,
+            rowsAhead = pos and pos.rowsAhead or nil,
+            age = pos and math.max(0, math.floor(now - (pos.at or now) + 0.5)) or nil,
+        }
+    end
+    table.sort(lots, function(a, b)
+        return a.auctionID < b.auctionID
+    end)
     local lastQuery = nil
     if self.lastCommodityQuery then
         lastQuery = {
@@ -1011,6 +1082,7 @@ function Core:status()
         verdicts = verdictStates,
         verdictAges = verdictAges,
         notFirst = notFirst,
+        lots = lots,
         lastCommodityQuery = lastQuery,
         itemChannel = self.settings.itemChannel,
         itemProbe = self.itemProbe.state,
@@ -1018,6 +1090,7 @@ function Core:status()
             count = cancelPlan.count,
             stale = #cancelPlan.stale,
             pending = self:pendingCancelCount(),
+            unknown = cancelPlan.unknown or 0,
             blocked = self.cancelBlocked and self.cancelBlocked.message or nil,
         },
         cancelMode = self.settings.cancelMode,

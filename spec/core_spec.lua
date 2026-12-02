@@ -6,9 +6,9 @@ require("VersaUndercutTracker.domain.cancel")
 require("VersaUndercutTracker.domain.alerts")
 local Core = require("VersaUndercutTracker.domain.core")
 
-local function makeRow(unitPrice, quantity, ownUnits)
+local function makeRow(unitPrice, quantity, ownUnits, auctionID)
     return {
-        auctionID = unitPrice * 100000 + quantity,
+        auctionID = auctionID or unitPrice * 100000 + quantity,
         unitPrice = unitPrice,
         quantity = quantity,
         ownUnits = ownUnits or 0,
@@ -586,9 +586,9 @@ describe("domain core", function()
         }
         core:onOwnedUpdated()
         market.rowsByItem = {
-            [13935] = { makeRow(954, 3), makeRow(954, 60, 60) },
-            [13932] = { makeRow(854, 10), makeRow(954, 20, 20) },
-            [13933] = { makeRow(900, 10), makeRow(954, 10, 10) },
+            [13935] = { makeRow(954, 3), makeRow(954, 60, 60, 1) },
+            [13932] = { makeRow(854, 10), makeRow(954, 20, 20, 2) },
+            [13933] = { makeRow(900, 10), makeRow(954, 10, 10, 3) },
         }
         core:onCommodityRows(13935)
         core:onCommodityRows(13932)
@@ -1037,5 +1037,68 @@ describe("domain core", function()
         core:onOwnedUpdated()
         assert.is_nil(core.ownlist.cancelRequested[999999])
         assert.is_nil(core.cancelBlocked)
+    end)
+
+    it("a lot behind under a FIRST key is red and planned; the first lot stays", function()
+        core:onAhOpen()
+        owned.records = { ownedRecord(1, 40, 0), ownedRecord(2, 40, 0) }
+        core:onOwnedUpdated()
+        -- lot 1 tops the min tier; a foreign 954 row sits above lot 2
+        market.rowsByItem = { [13935] = { makeRow(954, 40, 40, 1), makeRow(954, 20), makeRow(954, 40, 40, 2) } }
+        core:onCommodityRows(13935)
+        -- the key verdict still reads first (it follows the best own row)...
+        assert.equals("FIRST", core:status().verdicts["i:13935:0:0:0"])
+        -- ...but lot 2 is behind: red on both key forms, and planned alone
+        local s = core:status()
+        assert.is_true(s.notFirst["i:13935:0:0:0"])
+        assert.is_true(s.notFirst["i:13935:55:0:0"])
+        assert.equals("FIRST", s.lots[1].state)
+        assert.equals("TIED", s.lots[2].state)
+        assert.equals(20, s.lots[2].unitsAhead)
+        assert.equals(1, s.cancel.count)
+        local r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(2, r.lots[1].auctionID)
+        assert.equals("2", table.concat(cancelPort.calls, ","))
+    end)
+
+    it("positions follow the latest answer per key and drop with the owned list", function()
+        core:onAhOpen()
+        owned.records = { ownedRecord(1, 60, 0), ownedRecord(2, 60, 0) }
+        core:onOwnedUpdated()
+        market.rowsByItem = {
+            [13935] = { makeRow(954, 3), makeRow(954, 60, 60, 1), makeRow(954, 60, 60, 2) },
+        }
+        core:onCommodityRows(13935)
+        assert.equals("TIED", core.lotPositions[1].state)
+        assert.equals("TIED", core.lotPositions[2].state)
+        assert.equals(0, core:status().cancel.unknown)
+        -- before any answer a lot has no position at all
+        owned.records = { ownedRecord(1, 60, 0), ownedRecord(2, 60, 0), ownedRecord(3, 20, 0, { itemID = 13932 }) }
+        core:onOwnedUpdated()
+        assert.equals(1, core:status().cancel.unknown)
+        assert.equals("UNKNOWN", core:status().lots[3].state)
+        market.rowsByItem[13932] = { makeRow(854, 10), makeRow(954, 20, 20, 3) }
+        core:onCommodityRows(13932)
+        assert.equals(0, core:status().cancel.unknown)
+        -- the next 13935 answer no longer lists lot 2: its position goes with it
+        market.rowsByItem[13935] = { makeRow(954, 3), makeRow(954, 60, 60, 1) }
+        core:onCommodityRows(13935)
+        assert.is_nil(core.lotPositions[2])
+        assert.equals("UNKNOWN", core:status().lots[2].state)
+        -- the owned list catches up while the key stays live: lot 1 keeps its position
+        owned.records = { ownedRecord(1, 60, 0), ownedRecord(3, 20, 0, { itemID = 13932 }) }
+        core:onOwnedUpdated()
+        assert.is_not_nil(core.lotPositions[1])
+        assert.equals(2, #core:status().lots)
+        -- the whole key goes: its positions go with it
+        owned.records = { ownedRecord(3, 20, 0, { itemID = 13932 }) }
+        core:onOwnedUpdated()
+        assert.is_nil(core.lotPositions[1])
+        assert.equals("UNDERCUT", core.lotPositions[3].state)
+        -- resume re-baselines: no stale positions
+        core:pause()
+        core:resume()
+        assert.is_nil(next(core.lotPositions))
     end)
 end)

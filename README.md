@@ -30,9 +30,12 @@ and toast channels.
   N drop(s) in the last minute, scans slowed xM`; `/vut channel throttle.chat
   off` silences) and shown in `/vut status`.
 - **Cancel button** (left of the pause toggle in the auction house title
-  strip): cancels every own lot that is not first in queue - undercut or
-  tied - without the per-lot Blizzard dialog, all lots per item, deepest
-  undercut first. `CancelAuction` is hardware-event restricted on this
+  strip): cancels every own lot that is not first in queue - judged per lot:
+  undercut by a foreign row, or tied behind foreign units/listings at the
+  same price - without the per-lot Blizzard dialog, deepest undercut first.
+  Your own lots never count as competition, so a lot behind your own newer
+  lot (or priced above your own cheaper lot) stays; lots the last scan did
+  not see are skipped and named. `CancelAuction` is hardware-event restricted on this
   client, so the call runs inside the button's own OnClick: one click (or a
   keypress bound to `/click VUTCancelUndercutButton`) cancels one batch.
   One request is in flight at a time: the next click holds until the house
@@ -57,7 +60,7 @@ and toast channels.
 /vut scan                        refresh owned + poll every commodity now
 /vut pause | resume
 /vut probe                       re-run the item refresh gate probe
-/vut cancel                      cancel undercut/tied lots (one batch per call)
+/vut cancel                      cancel the lots that are not first (one batch per call)
 /vut cancel list                 dry run: what would be canceled + cost
 /vut cancel probe [mode] [id]    raw cancel probe: direct|popup|auto (type it)
 /vut set owned 10                owned poll seconds (5..120)

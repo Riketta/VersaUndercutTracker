@@ -82,4 +82,81 @@ describe("domain queue", function()
         assert.equals(1, under.cheaperCount)
         assert.equals("GONE", Queue.item({}).state)
     end)
+
+    it("lot positions: each own row verdicts from the foreign rows above it", function()
+        -- The real 13935 dump shape (separateOwnerItems=true), ids shortened.
+        local rows = {
+            { auctionID = 11, unitPrice = 714, quantity = 20, ownUnits = 0, isOwn = false },
+            { auctionID = 22, unitPrice = 714, quantity = 40, ownUnits = 40, isOwn = true },
+            { auctionID = 13, unitPrice = 714, quantity = 20, ownUnits = 0, isOwn = false },
+            { auctionID = 24, unitPrice = 714, quantity = 40, ownUnits = 40, isOwn = true },
+            { auctionID = 15, unitPrice = 715, quantity = 148, ownUnits = 0, isOwn = false },
+            { auctionID = 26, unitPrice = 716, quantity = 30, ownUnits = 30, isOwn = true },
+        }
+        local pos = Queue.lotPositions(rows)
+        assert.equals("TIED", pos[22].state)
+        assert.equals(20, pos[22].unitsAhead)
+        assert.equals(1, pos[22].rowsAhead)
+        assert.equals("TIED", pos[24].state)
+        assert.equals(40, pos[24].unitsAhead)
+        assert.equals(2, pos[24].rowsAhead)
+        assert.equals("UNDERCUT", pos[26].state)
+        assert.equals(2, pos[26].by)
+        assert.is_nil(pos[11])
+        assert.is_nil(next(Queue.lotPositions({})))
+        assert.is_nil(next(Queue.lotPositions(nil)))
+    end)
+
+    it("lot positions: own lots are never competition", function()
+        local pos = Queue.lotPositions({
+            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, isOwn = true },
+            { auctionID = 2, unitPrice = 954, quantity = 10, ownUnits = 10, isOwn = true },
+        })
+        -- own newer lot above own older lot, nothing foreign: both first
+        assert.equals("FIRST", pos[1].state)
+        assert.equals("FIRST", pos[2].state)
+        -- a lot priced above a cheaper OWN lot is not undercut either
+        pos = Queue.lotPositions({
+            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, isOwn = true },
+            { auctionID = 2, unitPrice = 960, quantity = 40, ownUnits = 40, isOwn = true },
+        })
+        assert.equals("FIRST", pos[2].state)
+        -- ...but a foreign row between them undercuts only the upper lot
+        pos = Queue.lotPositions({
+            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, isOwn = true },
+            { auctionID = 3, unitPrice = 957, quantity = 10, ownUnits = 0, isOwn = false },
+            { auctionID = 2, unitPrice = 960, quantity = 40, ownUnits = 40, isOwn = true },
+        })
+        assert.equals("FIRST", pos[1].state)
+        assert.equals("UNDERCUT", pos[2].state)
+        assert.equals(3, pos[2].by)
+        -- merged own row: only its foreign part competes with the lot below
+        pos = Queue.lotPositions({
+            { auctionID = 1, unitPrice = 954, quantity = 60, ownUnits = 10, isOwn = true },
+            { auctionID = 2, unitPrice = 954, quantity = 20, ownUnits = 20, isOwn = true },
+        })
+        assert.equals("FIRST", pos[1].state)
+        assert.equals("TIED", pos[2].state)
+        assert.equals(50, pos[2].unitsAhead)
+    end)
+
+    it("lot positions: item listings by display order, foreign ties above, unsorted higher rows ignored", function()
+        local function irow(id, unit, own, qty)
+            return { auctionID = id, unitPrice = unit, buyoutTotal = unit, quantity = qty or 1, isOwn = own == true }
+        end
+        local pos = Queue.lotPositions({
+            irow(7, 25000, false), -- higher-priced row displayed above: not competition
+            irow(1, 17700, true), -- first
+            irow(5, 17700, false), -- foreign tie below own: not ahead
+            irow(2, 17700, true), -- behind the foreign tie
+        })
+        assert.equals("FIRST", pos[1].state)
+        assert.equals("TIED", pos[2].state)
+        assert.equals(1, pos[2].rowsAhead)
+        assert.equals(1, pos[2].unitsAhead)
+        pos = Queue.lotPositions({ irow(5, 17700, false, 20), irow(2, 17700, true) })
+        assert.equals("TIED", pos[2].state)
+        assert.equals(1, pos[2].rowsAhead)
+        assert.equals(20, pos[2].unitsAhead)
+    end)
 end)

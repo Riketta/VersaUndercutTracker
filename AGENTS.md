@@ -28,7 +28,13 @@ AuctiMogger's fork evidence on the same build):
    (2026-11): `separate=true` from script passes the gate; own lots return as
    individual rows in post-time position within the tier (newest first,
    auctionID-descending), while foreign same-price listings may still merge
-   among themselves - rows above the first own row are the unitsAhead.
+   among themselves - rows above the first own row are the unitsAhead. Own
+   rows carry the REAL auctionID (observed 2026-12: commodity own rows
+   195691811/195671650 = the OWNED active rows), and Blizzard's own
+   Auctions-tab cancel path reads `itemSearchResultInfo.auctionID` for own
+   ITEM rows too (`Blizzard_AuctionHouseAuctionsFrame.lua`,
+   OnItemSearchResultSelected -> SelectAuction) - per-lot verdicts
+   (`Queue.lotPositions`) match market rows to owned lots by auctionID.
 3. **Owned list** (`GetOwnedAuctionInfo`): `status 0=Active, 1=Sold`; the
    status-1 rows are a per-sale LEDGER (qty + gold; `buyoutAmount = qty x
    unit price` there), can repeat an auctionID, and vanish eventually.
@@ -124,8 +130,8 @@ VersaUndercutTracker/          the addon folder (full name; TOC title is VUT)
     types.lua                  boundary validators, key identity, money
     config.lua                 settings defaults/clamps, untrusted coercion
     ownlist.lua                owned-snapshot diff state machine + ledger
-    queue.lua                  match-order verdicts (commodity/item)
-    cancel.lua                 cancel plan: not-first lots -> ordered lots, cost, echo text
+    queue.lua                  match-order verdicts (commodity/item) + per-lot positions
+    cancel.lua                 cancel plan: every lot not first -> ordered lots, cost, echo text
     alerts.lua                 severity map, cooldown gate, message text
     core.lua                   orchestration (driven beats, transitions)
   ports/                       @meta contract docs only (inbound/outbound)
@@ -182,7 +188,8 @@ summary-row paint hooks through the official
 `ScrollUtil.AddInitializedFrameCallback` (post-init addon access point) and
 writes only `SetTextColor` on the row's own Text, restoring the captured
 original color; verdict-driven display policy (which states count as
-not-first) lives in the domain (`status().notFirst`).
+not-first) lives in the domain (`status().notFirst` - a key is not-first
+when any of its lots sits behind foreign competition).
 
 The ONE write to game state is `C_AuctionHouse.CancelAuction` through the
 CancelPort (`adapters/outbound/ah_cancel.lua`, pcall-wrapped), issued only
@@ -250,9 +257,18 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   alerts; resuming while running is a no-op.
 - Cancel button (`VUTCancelUndercutButton`, left of the pause toggle):
   `Core:cancelUndercut` cancels up to `cancelBatch` (default 1) planned lots
-  per hardware event - every active lot of each UNDERCUT/TIED key (the
-  `notFirst` policy; commodity lots resolve to the bare market-key verdict),
-  deepest undercut first. ONE request in flight: while any cancel awaits the
+  per hardware event - every active lot whose OWN market position is not
+  first (`Queue.lotPositions`: UNDERCUT when a foreign row is cheaper, TIED
+  when foreign units/listings at the same price sit above the lot; the
+  seller's own lots never count as competition, so a lot behind a newer own
+  lot or priced above a cheaper own lot stays). A key whose best lot is not
+  first has no first lot at all; a FIRST key can still hide lots that fell
+  behind - those are the per-lot win. Lots with no position from the last
+  market answer are skipped and named ("no market position yet"); positions
+  are stamped with the key verdict and age under the same `maxAge` gate.
+  `status().notFirst` marks a key when ANY of its lots is behind (red = the
+  plan has work), `status().lots` / `/vut status` list the per-lot positions.
+  Deepest undercut first. ONE request in flight: while any cancel awaits the
   house's confirmation the next click holds - the AUCTION_CANCELED push
   confirms the pending lot (one candidate, payload-less on this fork), so a
   click cadence of ~2 s works; nothing is issued inside the 1 s post-drop
@@ -274,7 +290,7 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   `direct` calls the API from the button's OnClick; `popup` opens Blizzard's
   `CANCEL_AUCTION` dialog and the user clicks Accept; `auto` opens it and
   clicks Accept inside the same OnClick - all three keep the restricted
-  call on a hardware-event stack. Verdicts older than `Cancel.maxAge`
+  call on a hardware-event stack. Positions older than `Cancel.maxAge`
   (8 item rotations, min 30 s) are skipped with a stale hint unless paused;
   lots the client refuses (`CanCancelAuction` false) are counted, not
   issued. A refused call flags `blocked` (button label + `/vut cancel probe`)
