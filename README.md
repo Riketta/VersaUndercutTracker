@@ -63,9 +63,9 @@ and toast channels.
 /vut cancel                      cancel the lots that are not first (one batch per call)
 /vut cancel list                 dry run: what would be canceled + cost
 /vut cancel probe [mode] [id]    raw cancel probe: direct|popup|auto (type it)
-/vut set owned 10                owned poll seconds (5..120)
-/vut set commodity 8             per-item commodity beat (5..300)
-/vut set rotation 30             item beat (10..600)
+/vut set owned 3                 owned poll seconds (2..120, default 3)
+/vut set commodity 2             per-item commodity beat (1..300, default 2)
+/vut set rotation 5              item beat (5..600, default 5)
 /vut set lowpct 25               low-quantity % threshold (0 = off)
 /vut set items auto|passive|click|off
 /vut set cancelbatch 1           lots canceled per click (1..10)
