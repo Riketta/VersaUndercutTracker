@@ -32,7 +32,8 @@
 ---@field resume fun(self: any)
 ---@field scanNow fun(self: any)
 ---@field cadence fun(self: any): {owned: number, commodity: number, item: number} effective beat seconds (configured x throttle slowdown)
----@field requestOwned fun(self: any, source: string): boolean, number|nil one owned query channel: startup/open/resume/scan send at once, events coalesce into the beat, the beat reports holds
+---@field requestOwned fun(self: any, source: string): boolean, number|nil one owned query channel:
+---startup/open/resume/scan send at once, events coalesce into the beat, the beat reports holds
 ---@field testAlert fun(self: any, kind: string)
 ---@field status fun(self: any): table
 ---@field planCancel fun(self: any, withCosts: boolean|nil): CancelPlan the lots a Cancel click would cancel
