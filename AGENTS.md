@@ -104,7 +104,7 @@ AuctiMogger's fork evidence on the same build):
    can itself be dropped by the throttle. Consequences: the core issues
    ONE request in flight (holds while any cancel is pending), beats slow
    down adaptively on drops, nothing is issued inside the post-drop window
-   or within 2 s of the last cancel, the AUCTION_CANCELED push confirms the
+   or within 1 s of the last cancel, the AUCTION_CANCELED push confirms the
    pending lot (no owned round-trip needed), and `cancelMode` = popup/auto
    routes through Blizzard's own `CANCEL_AUCTION` dialog (its OnAccept is
    the same API call) as the diagnostic/fallback path
@@ -271,8 +271,10 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   Deepest undercut first. ONE request in flight: while any cancel awaits the
   house's confirmation the next click holds - the AUCTION_CANCELED push
   confirms the pending lot (one candidate, payload-less on this fork), so a
-  click cadence of ~2 s works; nothing is issued inside the 1 s post-drop
-  window or within 2 s of the last issued cancel, and a drop seen while a
+  click cadence of ~1 s works; nothing is issued inside the 1 s post-drop
+  window or within 1 s of the last issued cancel (2 s until 2026-12, too
+  slow in play - the in-flight hold and the post-drop grace cover a dropped
+  cancel), and a drop seen while a
   cancel is pending shortens the confirmation grace from 8 s to 3 s
   ("cancel dropped by the house throttle - click again"; the hold line names a
   drop seen meanwhile and counts down to the retry). The grace is evaluated by

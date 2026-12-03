@@ -39,7 +39,7 @@ and toast channels.
   client, so the call runs inside the button's own OnClick: one click (or a
   keypress bound to `/click VUTCancelUndercutButton`) cancels one batch.
   One request is in flight at a time: the next click holds until the house
-  confirms the previous one (~2 s per lot); market scans pause meanwhile.
+  confirms the previous one (~1 s per lot); market scans pause meanwhile.
   Clicks within 0.5 s of an issued cancel are ignored, and a held click
   explains itself once per 2 s. Nothing is issued while the house is
   throttling; a cancel the throttle dropped is reported as

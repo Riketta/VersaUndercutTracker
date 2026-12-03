@@ -70,15 +70,18 @@ local THROTTLE_WINDOW_SECONDS = 60
 --- each would spend a message against the shared budget.
 local OWNED_REFRESH_MIN_SECONDS = 0.5
 --- Cancel pacing against the house's rate limit: never issue inside the
---- post-drop backoff, keep this floor between issued cancels (observed: the
---- fourth of four ~1s-spaced cancels was silently dropped). The market beats
---- hold for the whole time a cancel awaits the house plus a quiet window after
---- each issue (Core:marketHeld) so the confirmation push has room; the owned
---- beat keeps running - it is the truth channel that frees a request the house
---- never honored. No owned query rides out right behind the cancel either:
---- two messages in one frame is the burst this fork's limiter drops, and a
---- dropped owned query would read as a dropped cancel (dropSeenSinceCancel).
-local CANCEL_MIN_INTERVAL = 2
+--- post-drop backoff, keep this floor between issued cancels. Observed: three
+--- of four ~1s-spaced cancels executed, the fourth was dropped under 33
+--- drops/min - the one-in-flight hold and the post-drop grace absorb a dropped
+--- one, and the 2 s floor felt slow in play (2026-12), so the floor is 1 s.
+--- The market beats hold for the whole time a cancel awaits the house plus a
+--- quiet window after each issue (Core:marketHeld) so the confirmation push
+--- has room; the owned beat keeps running - it is the truth channel that frees
+--- a request the house never honored. No owned query rides out right behind
+--- the cancel either: two messages in one frame is the burst this fork's
+--- limiter drops, and a dropped owned query would read as a dropped cancel
+--- (dropSeenSinceCancel).
+local CANCEL_MIN_INTERVAL = 1
 local CANCEL_PAUSE_SECONDS = 2
 --- Click debounce: a double-click is one intent. Clicks this close after an
 --- issued cancel are ignored without an echo.

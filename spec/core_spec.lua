@@ -1013,18 +1013,19 @@ describe("domain core", function()
         clock.t = clock.t + 0.6
         local r = core:cancelUndercut()
         assert.equals(0, r.requested)
-        -- the pacing floor (2s) outlives the confirmation; its echo is not the
+        -- the pacing floor (1s) outlives the confirmation; its echo is not the
         -- throttle's - no drop happened
-        assert.equals("wait 2s between cancels", r.message)
+        assert.equals("wait 1s between cancels", r.message)
         assert.is_nil(r.silent)
         -- a repeat inside the echo window carries the reason but stays silent
         r = core:cancelUndercut()
-        assert.equals("wait 2s between cancels", r.message)
+        assert.equals("wait 1s between cancels", r.message)
         assert.is_true(r.silent)
         assert.equals(0, #require("VersaUndercutTracker.domain.cancel").echo(r, function()
             return "x"
         end))
-        clock.t = clock.t + 2
+        -- past the 1s floor (0.6 + 0.5): the next lot goes out
+        clock.t = clock.t + 0.5
         r = core:cancelUndercut()
         assert.equals(1, r.requested)
         assert.equals(3, r.lots[1].auctionID)
