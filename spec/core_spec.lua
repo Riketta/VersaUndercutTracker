@@ -636,7 +636,7 @@ describe("domain core", function()
         local held = core:cancelUndercut()
         assert.equals(0, held.requested)
         assert.equals(2, #cancelPort.calls)
-        assert.equals("waiting for the house to confirm the last cancel (2 pending)", held.message)
+        assert.equals("waiting for the house to confirm the last cancel (2 pending, retry in 8s)", held.message)
         -- the house confirms: the snapshot drops the two lots
         owned.records = { ownedRecord(1, 60, 0) }
         core:onOwnedUpdated()
@@ -876,6 +876,104 @@ describe("domain core", function()
         assert.equals(before, #notify.dispatched)
     end)
 
+    it("the grace frees an unconfirmed request with NO owned snapshot; the click re-issues it", function()
+        seedCancelPlan()
+        assert.equals(1, core:cancelUndercut().requested)
+        -- the owned channel is starved (throttle slowdown/drops) or paused:
+        -- no snapshot lands, so onOwnedUpdated never gets to run the grace
+        clock.t = clock.t + 8
+        local r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(2, r.lots[1].auctionID)
+        assert.equals("2,2", table.concat(cancelPort.calls, ","))
+        assert.is_true(r.retried)
+        assert.is_nil(core:status().cancel.blocked)
+        local echo = require("VersaUndercutTracker.domain.cancel").echo(r, function()
+            return "Item"
+        end)
+        assert.is_not_nil(echo[1]:find("(retried: the house did not confirm the last request)", 1, true))
+    end)
+
+    it("the button sees the aged-out request too (1 Hz status, no snapshot)", function()
+        seedCancelPlan()
+        core:cancelUndercut()
+        clock.t = clock.t + 7.5
+        assert.equals(1, core:status().cancel.pending)
+        assert.is_nil(core:status().cancel.blocked)
+        clock.t = clock.t + 0.5
+        local cancel = core:status().cancel
+        assert.equals(0, cancel.pending)
+        assert.equals(3, cancel.count)
+        assert.equals("no cancel confirmation 8s after the request", cancel.blocked)
+    end)
+
+    it("a throttle drop shortens the grace with no owned snapshot either", function()
+        seedCancelPlan()
+        core:cancelUndercut()
+        core:onThrottleDrop()
+        clock.t = clock.t + 3
+        local r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(2, r.lots[1].auctionID)
+        assert.is_true(r.retried)
+        assert.equals("2,2", table.concat(cancelPort.calls, ","))
+    end)
+
+    it("the drop flag dies with the request it was attributed to", function()
+        seedCancelPlan()
+        core:cancelUndercut()
+        core:onThrottleDrop()
+        assert.is_true(core.dropSeenSinceCancel)
+        clock.t = clock.t + 3
+        core:status()
+        assert.is_false(core.dropSeenSinceCancel)
+    end)
+
+    it("held beats resume once the grace passes, without a snapshot", function()
+        seedCancelPlan()
+        core:cancelUndercut()
+        local queries = #market.commodityQueries
+        core:beatCommodities()
+        assert.equals(queries, #market.commodityQueries)
+        clock.t = clock.t + 8
+        core:beatCommodities()
+        assert.equals(queries + 1, #market.commodityQueries)
+    end)
+
+    it("the push confirms the pending lot while paused; no owned query rides out", function()
+        seedCancelPlan()
+        core:pause()
+        assert.equals(1, core:cancelUndercut().requested)
+        local refreshes = owned.refreshes
+        core:onCanceledHint()
+        assert.is_nil(core.ownlist.cancelRequested[2])
+        assert.is_not_nil(core.ownlist.cancelConfirmed[2])
+        assert.equals(0, core:status().cancel.pending)
+        assert.equals(refreshes, owned.refreshes)
+        clock.t = clock.t + 2
+        local r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(3, r.lots[1].auctionID)
+        assert.is_nil(r.retried)
+        assert.equals(refreshes, owned.refreshes)
+    end)
+
+    it("paused with no push: the hold counts down and the grace frees the lot on the next click", function()
+        seedCancelPlan()
+        core:pause()
+        assert.equals(1, core:cancelUndercut().requested)
+        clock.t = clock.t + 7
+        local held = core:cancelUndercut()
+        assert.equals("waiting for the house to confirm the last cancel (1 pending, retry in 1s)", held.message)
+        assert.equals(1, #cancelPort.calls)
+        clock.t = clock.t + 1
+        local r = core:cancelUndercut()
+        assert.equals(1, r.requested)
+        assert.equals(2, r.lots[1].auctionID)
+        assert.is_true(r.retried)
+        assert.equals("2,2", table.concat(cancelPort.calls, ","))
+    end)
+
     it("cancelProbe issues one raw cancel for the given or first planned lot", function()
         seedCancelPlan()
         local r = core:cancelProbe(nil)
@@ -1002,10 +1100,10 @@ describe("domain core", function()
         -- past the window the pending hold speaks - once per echo window
         clock.t = clock.t + 0.3
         local held = core:cancelUndercut()
-        assert.equals("waiting for the house to confirm the last cancel (1 pending)", held.message)
+        assert.equals("waiting for the house to confirm the last cancel (1 pending, retry in 8s)", held.message)
         assert.is_nil(held.silent)
         held = core:cancelUndercut()
-        assert.equals("waiting for the house to confirm the last cancel (1 pending)", held.message)
+        assert.equals("waiting for the house to confirm the last cancel (1 pending, retry in 8s)", held.message)
         assert.is_true(held.silent)
         clock.t = clock.t + 2
         held = core:cancelUndercut()
@@ -1020,7 +1118,10 @@ describe("domain core", function()
         core:onThrottleDrop()
         clock.t = clock.t + 0.6
         local held = core:cancelUndercut()
-        assert.equals("waiting for the house to confirm the last cancel (1 pending, throttle drop seen)", held.message)
+        assert.equals(
+            "waiting for the house to confirm the last cancel (1 pending, throttle drop seen, retry in 3s)",
+            held.message
+        )
         assert.equals(1, core:status().cancel.pending)
     end)
 

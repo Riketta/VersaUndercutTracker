@@ -91,6 +91,9 @@ local CANCEL_SKIP_ECHO_SECONDS = 2
 local CANCEL_HINT_WINDOW = 10
 --- Confirmation grace before a request counts as never honored; a throttle
 --- drop seen since the request shortens it (the cancel itself was dropped).
+--- Every pending reader ages requests out (Core:reconcileCancels) - never
+--- only the owned snapshot: that channel is what the throttle starves, and
+--- nothing ingests while paused, so a hold must not depend on it.
 local CANCEL_CONFIRM_SECONDS = 8
 local CANCEL_CONFIRM_AFTER_DROP_SECONDS = 3
 
@@ -646,14 +649,18 @@ function Core:onExpiredHint(auctionID)
 end
 
 function Core:onCanceledHint()
-    if self.paused then
-        return
-    end
     local now = self.clock:now()
     -- With one request in flight the push confirms THAT lot: free it for
     -- the next click at once (the owned diff classifies the closure later).
+    -- The bookkeeping runs while paused too: cancel-while-paused is a
+    -- supported workflow and nothing else would release the request (no
+    -- owned ingestion while paused) - the button sat on "waiting" until
+    -- resume. Only the owned query is monitoring and stays off.
     self:confirmOldestPendingCancel(now)
     self.ownlist:openCancelWindow(now, 10)
+    if self.paused then
+        return
+    end
     self:refreshOwned(false)
 end
 
@@ -686,20 +693,27 @@ end
 
 -- ===== cancel port (hardware-driven: see adapters/outbound/ah_cancel.lua) ===
 
---- Cancels still awaiting the house on lots the own list holds. Entries for
---- ids the list never had do not count: the fork's cancel payloads are not
---- owned auctionIDs (the post-hook argument is untrustworthy), and such an
---- entry must never hold the beats or the button.
----@return number
+--- Cancels still awaiting the house on lots the own list holds, after aging
+--- out requests past the confirmation grace (so no caller can be held by a
+--- request the house already failed to honor). Entries for ids the list
+--- never had do not count: the fork's cancel payloads are not owned
+--- auctionIDs (the post-hook argument is untrustworthy), and such an entry
+--- must never hold the beats or the button.
+---@return number count
+---@return number|nil lastAt stamp of the newest request (the hold's horizon)
 function Core:pendingCancelCount()
+    self:reconcileCancels(self.clock:now())
     local active = self.ownlist.active
-    local count = 0
-    for auctionID in pairs(self.ownlist.cancelRequested) do
+    local count, lastAt = 0, nil
+    for auctionID, at in pairs(self.ownlist.cancelRequested) do
         if active[auctionID] then
             count = count + 1
+            if type(at) == "number" and (not lastAt or at > lastAt) then
+                lastAt = at
+            end
         end
     end
-    return count
+    return count, lastAt
 end
 
 --- True while the market beats must not send: the post-drop backoff, a
@@ -739,6 +753,8 @@ end
 ---@param withCosts boolean|nil
 ---@return CancelPlan
 function Core:planCancel(withCosts)
+    -- Requests past the grace are not pending anymore: back in the plan.
+    self:reconcileCancels(self.clock:now())
     local costFn = nil
     local port = self.cancelPort
     if withCosts and port and port.cancelCost then
@@ -772,10 +788,18 @@ end
 --- separates issued cancels. A click inside the debounce window is ignored
 --- without an echo; a held click echoes its reason once per window (a queue
 --- cannot exist here: the restricted call only runs on a hardware-event stack,
---- so the next lot always needs the next click). Mode "popup" opens Blizzard's
---- dialog and leaves Accept to the user; "auto" clicks Accept in-stack.
+--- so the next lot always needs the next click). A request past the
+--- confirmation grace is aged out on the click itself - the owned channel
+--- must not be the only judge (the throttle starves it; nothing ingests while
+--- paused) - so the lot is back in this click's plan and the echo says the
+--- cancel was retried. Mode "popup" opens Blizzard's dialog and leaves Accept
+--- to the user; "auto" clicks Accept in-stack.
 ---@return CancelResult
 function Core:cancelUndercut()
+    local now = self.clock:now()
+    -- Age out requests the house never honored BEFORE planning: a freed lot
+    -- is back in this click's plan.
+    local freed = self:reconcileCancels(now)
     local plan = self:planCancel(true)
     ---@type CancelResult
     local result = {
@@ -787,6 +811,7 @@ function Core:cancelUndercut()
         cost = 0,
         blocked = false,
         message = nil,
+        retried = freed > 0 or nil,
         plan = plan,
     }
     if not self.sessionOpen then
@@ -798,19 +823,26 @@ function Core:cancelUndercut()
         result.message = "cancel port not wired"
         return result
     end
-    local now = self.clock:now()
     -- Debounce: a double-click is one intent - no echo, no second request.
     if self.lastCancelIssuedAt and (now - self.lastCancelIssuedAt) < CANCEL_DEBOUNCE_SECONDS then
         result.silent = true
         return result
     end
-    local inFlight = self:pendingCancelCount()
+    local inFlight, lastAt = self:pendingCancelCount()
     if inFlight > 0 then
-        local note = self.dropSeenSinceCancel and ", throttle drop seen" or ""
+        -- The hold is bounded: say when a click will be accepted again.
+        local notes = { ("%d pending"):format(inFlight) }
+        if self.dropSeenSinceCancel then
+            notes[#notes + 1] = "throttle drop seen"
+        end
+        if lastAt then
+            local left = math.max(0, math.ceil(self:cancelConfirmLimit() - (now - lastAt)))
+            notes[#notes + 1] = ("retry in %ds"):format(left)
+        end
         return self:holdCancel(
             result,
             "pending",
-            ("waiting for the house to confirm the last cancel (%d pending%s)"):format(inFlight, note),
+            ("waiting for the house to confirm the last cancel (%s)"):format(table.concat(notes, ", ")),
             now
         )
     end
@@ -931,21 +963,34 @@ function Core:cancelProbe(auctionID, mode)
     return { auctionID = target, ok = ok, message = err, planned = plan.count, mode = path }
 end
 
+--- Confirmation grace for the current state: a throttle drop seen since the
+--- request means the cancel itself was most likely dropped.
+---@return number seconds
+function Core:cancelConfirmLimit()
+    return self.dropSeenSinceCancel and CANCEL_CONFIRM_AFTER_DROP_SECONDS or CANCEL_CONFIRM_SECONDS
+end
+
 --- Outcome check for issued cancel requests: a lot still ACTIVE this long
 --- after its request was never honored (a hardware/taint block pcall may not
 --- surface, or the throttle dropped the message). Flags the refusal for the
 --- button and drops the pending mark so the next click does not skip the lot
 --- forever. A request whose id the own list never held is swept silently -
 --- it is not a lot, it is a fork payload quirk, and it must not hold anything.
+--- Called by every pending reader (clicks, beats, status), not only on owned
+--- snapshots: the owned channel is what the throttle starves, and nothing
+--- ingests while paused - the hold must never outlive the grace.
 ---@param now number session clock seconds
+---@return number freed requests dropped for lots still listed (a click re-issues them)
 function Core:reconcileCancels(now)
     local pending = self.ownlist.cancelRequested
     local dropped = self.dropSeenSinceCancel
-    local limit = dropped and CANCEL_CONFIRM_AFTER_DROP_SECONDS or CANCEL_CONFIRM_SECONDS
+    local limit = self:cancelConfirmLimit()
+    local freed = 0
     for auctionID, requestedAt in pairs(pending) do
         if type(requestedAt) == "number" and (now - requestedAt) >= limit then
             pending[auctionID] = nil
             if self.ownlist.active[auctionID] then
+                freed = freed + 1
                 self.cancelBlocked = {
                     at = now,
                     message = dropped and "cancel dropped by the house throttle - click again"
@@ -954,6 +999,12 @@ function Core:reconcileCancels(now)
             end
         end
     end
+    -- The drop was attributed to a request that is gone now: a stale flag
+    -- must not shorten the grace of the next one.
+    if freed > 0 and not next(pending) then
+        self.dropSeenSinceCancel = false
+    end
+    return freed
 end
 
 -- ===== control port (slash / console / future GUI) ===========================

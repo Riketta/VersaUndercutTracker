@@ -10,8 +10,9 @@
 -- behind the seller's own newer lot is not cancelable. Lots with no position
 -- from the last market answer are skipped (never cancel a lot whose place in
 -- the queue is unknown); lots with a cancel already requested are left out
--- until the next owned snapshot confirms them, so a double click never
--- re-requests the same lot.
+-- until the house confirms it or the confirmation grace passes (the core ages
+-- requests out on every read), so a double click never re-requests the same
+-- lot and a dropped request never blocks the lot forever.
 --
 -- Stale positions are skipped unless the caller is paused: item keys only
 -- re-verdict on the rotation (or while the Auctions tab drives the click
@@ -75,6 +76,7 @@ end
 ---@field blocked boolean the client refused a call
 ---@field message string|nil refusal or skip reason
 ---@field silent boolean|nil nothing to echo: a debounced click or a repeated hold
+---@field retried boolean|nil this click first freed a request the house never confirmed (echoed: explains the wait)
 ---@field plan CancelPlan the plan the batch was cut from
 
 --- Builds the cancel plan: every active lot whose own position is not first.
@@ -318,6 +320,9 @@ function Cancel.echo(result, label)
             end
         end
         local line = ("canceled %d lot(s): %s"):format(result.requested, table.concat(names, ", "))
+        if result.retried then
+            line = line .. " (retried: the house did not confirm the last request)"
+        end
         if result.cost and result.cost > 0 then
             line = line .. (" (cost %s)"):format(Types.money(result.cost))
         end

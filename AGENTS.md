@@ -275,7 +275,17 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   window or within 2 s of the last issued cancel, and a drop seen while a
   cancel is pending shortens the confirmation grace from 8 s to 3 s
   ("cancel dropped by the house throttle - click again"; the hold line names a
-  drop seen meanwhile). Spam control: a click within 0.5 s of an issued cancel
+  drop seen meanwhile and counts down to the retry). The grace is evaluated by
+  EVERY pending reader - the click itself, `planCancel`, `pendingCancelCount`
+  (hence the beats and the 1 Hz button refresh) - never only by an owned
+  snapshot, which is the channel the throttle starves and which nothing
+  ingests while paused. A request past it is dropped, the lot returns to the
+  plan and the next click re-issues it ("retried" in the echo); the
+  AUCTION_CANCELED push confirms the pending lot while paused too (bookkeeping
+  only, no owned query). Root cause of the endless "waiting" reported in game
+  (2026-12): the grace only ran inside `onOwnedUpdated`, so the hold outlived
+  it whenever owned snapshots were slowed/dropped or paused. Spam control: a
+  click within 0.5 s of an issued cancel
   is ignored without an echo, and a held click echoes its reason once per 2 s
   per reason - a queue cannot exist here, the restricted call only runs on a
   hardware-event stack, so the next lot always needs the next click (the
