@@ -54,9 +54,12 @@ end
 -- ===== sanitized shapes ======================================================
 
 --- One own auction record, sanitized from OwnedAuctionInfo. `status` follows
---- the wire enum (0 = Active, 1 = Sold/closed ledger record). `unitPrice`:
---- commodities carry the unit price in buyoutAmount (verified in game);
---- item stacks are divided (stack semantics still to verify in game).
+--- the wire enum (0 = Active, 1 = Sold/closed ledger record). `unitPrice` on
+--- Active records IS buyoutAmount: commodities carry the unit price there
+--- (verified in game), and an item auction is ONE unit - Blizzard's item sell
+--- frame posts a quantity as one auction per unit (multisell) with per-item
+--- price inputs, so there is no stack total to divide. Ledger rows carry the
+--- sale total instead (the ledger logic reads buyoutRaw).
 ---@class OwnLot
 ---@field auctionID number
 ---@field keyString string
@@ -100,16 +103,6 @@ function Types.sanitizeOwnLot(raw, commodity)
         return nil
     end
     local buyout = raw.buyoutAmount
-    local unitPrice = nil
-    if buyout ~= nil then
-        if commodity then
-            unitPrice = buyout
-        elseif raw.quantity > 0 then
-            unitPrice = math.floor(buyout / raw.quantity + 0.5)
-        else
-            unitPrice = buyout
-        end
-    end
     local key = raw.itemKey
     return {
         auctionID = raw.auctionID,
@@ -121,7 +114,7 @@ function Types.sanitizeOwnLot(raw, commodity)
         quantity = raw.quantity,
         status = raw.status,
         buyoutRaw = buyout,
-        unitPrice = unitPrice,
+        unitPrice = buyout,
         isCommodity = commodity,
         timeLeftSeconds = raw.timeLeftSeconds,
         itemLink = type(raw.itemLink) == "string" and raw.itemLink or nil,
@@ -166,13 +159,19 @@ function Types.sanitizeMarketRow(raw)
     }
 end
 
---- One competitor listing of an item (non-commodity) search, sanitized.
+--- One row of an item (non-commodity) search, sanitized. Every item auction
+--- is one unit, so buyoutAmount IS the per-listing price - never divided.
+--- `quantity` therefore counts the same-price LISTINGS merged into the row
+--- (1 in the per-listing shape; several sellers' listings in the grouped
+--- shape the client caches from a separateOwnerItems=false query). A merged
+--- own row hides foreign co-tenants; the queue counts them with the own share
+--- the core annotates from the owned lots (ownAtPrice).
 ---@class ItemRow
----@field auctionID number
----@field unitPrice number|nil per-unit buyout (total/quantity)
----@field buyoutTotal number|nil
----@field quantity number
----@field isOwn boolean
+---@field auctionID number the row's representative listing id
+---@field unitPrice number|nil the listing price (= per-unit price)
+---@field quantity number listings merged into the row
+---@field ownersCount number sellers merged into the row
+---@field isOwn boolean the seller's listing rides in this row
 
 ---@param raw any
 ---@return ItemRow|nil
@@ -189,16 +188,11 @@ function Types.sanitizeItemRow(raw)
     if not isMoney(raw.buyoutAmount) then
         return nil
     end
-    local total = raw.buyoutAmount
-    local unit = nil
-    if total ~= nil then
-        unit = math.floor(total / raw.quantity + 0.5)
-    end
     return {
         auctionID = raw.auctionID,
-        unitPrice = unit,
-        buyoutTotal = total,
+        unitPrice = raw.buyoutAmount,
         quantity = raw.quantity,
+        ownersCount = isCount(raw.totalNumberOfOwners) and raw.totalNumberOfOwners or 1,
         isOwn = raw.containsOwnerItem == true,
     }
 end

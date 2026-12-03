@@ -407,7 +407,7 @@ describe("domain core", function()
         core:onOwnedUpdated()
         local key = { itemID = 10123, itemLevel = 57, itemSuffix = 14327, battlePetSpeciesID = 0 }
         local function irow(unit, own)
-            return { auctionID = unit, unitPrice = unit, buyoutTotal = unit, quantity = 1, isOwn = own == true }
+            return { auctionID = unit, unitPrice = unit, quantity = 1, ownersCount = 1, isOwn = own == true }
         end
         market.itemRowsByItemID = { [10123] = { irow(17700), irow(17700, true) } }
         core:onItemRows(key)
@@ -420,6 +420,59 @@ describe("domain core", function()
         core:onItemRows(key)
         assert.equals(2, #notify.dispatched)
         assert.is_true(notify.dispatched[2].text:find("2 listings sell before yours") ~= nil)
+    end)
+
+    it("item rows in the grouped shape: listing prices, co-tenants tie, positions reach the lot", function()
+        core:onAhOpen()
+        owned.records = {
+            ownedRecord(
+                178228136,
+                1,
+                0,
+                { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false, unit = 299800 }
+            ),
+        }
+        core:onOwnedUpdated()
+        local key = { itemID = 10123, itemLevel = 57, itemSuffix = 14327, battlePetSpeciesID = 0 }
+        local keyString = "i:10123:57:14327:0"
+        -- 2026-12 Shifting Cloak dump: the own 29g 98s lot rides in a 3-seller
+        -- row whose representative id is FOREIGN; 7 listings sit at 29g 99s.
+        market.itemRowsByItemID = {
+            [10123] = {
+                { auctionID = 9001, unitPrice = 299900, quantity = 7, ownersCount = 4, isOwn = false },
+                { auctionID = 9002, unitPrice = 299800, quantity = 3, ownersCount = 3, isOwn = true },
+            },
+        }
+        core:onItemRows(key)
+        local verdict = core.verdicts[keyString]
+        assert.equals("TIED", verdict.state)
+        assert.equals(299800, verdict.ownMin)
+        assert.equals(299800, verdict.cheapest)
+        assert.equals(2, verdict.rowsAhead)
+        assert.equals(1, #notify.dispatched)
+        assert.equals("tied", notify.dispatched[1].kind)
+        assert.equals(
+            "[Item10123] tied at market min 29g 98s - 2 listing(s) at your price, order unknown",
+            notify.dispatched[1].text
+        )
+        -- the lot rides in a row keyed by another id: it still gets the position
+        local plan = core:planCancel(false)
+        assert.equals(1, plan.count)
+        assert.equals(178228136, plan.lots[1].auctionID)
+        assert.equals("TIED", plan.lots[1].state)
+        assert.equals(2, plan.lots[1].rowsAhead)
+        assert.equals(299800, plan.lots[1].unitPrice)
+        -- a cheaper foreign LISTING is a real undercut at listing prices
+        market.itemRowsByItemID = {
+            [10123] = {
+                { auctionID = 9001, unitPrice = 200000, quantity = 1, ownersCount = 1, isOwn = false },
+                { auctionID = 9002, unitPrice = 299800, quantity = 1, ownersCount = 1, isOwn = true },
+            },
+        }
+        core:onItemRows(key)
+        assert.equals("UNDERCUT", core.verdicts[keyString].state)
+        assert.equals(99800, core.verdicts[keyString].by)
+        assert.equals(2, #notify.dispatched)
     end)
 
     it("pause freezes monitoring; resume re-baselines silently", function()

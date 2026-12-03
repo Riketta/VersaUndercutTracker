@@ -31,7 +31,9 @@ describe("domain types", function()
         assert.equals(954, lot.unitPrice)
         assert.equals("i:13935:55:0:0", lot.keyString)
 
-        -- Item record: unit price derived by dividing the stack total.
+        -- Item record: an item auction is ONE unit, so buyoutAmount IS the
+        -- unit price - never divided (2026-12 Shifting Cloak case: a 29g 98s
+        -- lot read as 9g 99s 33c by the old stack division).
         local item = Types.sanitizeOwnLot({
             auctionID = 178228136,
             itemKey = { itemID = 10123, itemLevel = 57, itemSuffix = 14327, battlePetSpeciesID = 0 },
@@ -41,6 +43,15 @@ describe("domain types", function()
         }, false)
         ---@cast item OwnLot
         assert.equals(17700, item.unitPrice)
+        local odd = Types.sanitizeOwnLot({
+            auctionID = 178228137,
+            itemKey = { itemID = 10123, itemLevel = 57, itemSuffix = 14327, battlePetSpeciesID = 0 },
+            quantity = 3,
+            status = 0,
+            buyoutAmount = 299800,
+        }, false)
+        ---@cast odd OwnLot
+        assert.equals(299800, odd.unitPrice)
 
         -- Ledger (Sold) record: buyoutAmount is the sale total (qty * unit).
         local sale = Types.sanitizeOwnLot({
@@ -91,6 +102,49 @@ describe("domain types", function()
 
         assert.is_nil(Types.sanitizeMarketRow({ auctionID = 1, unitPrice = 0, quantity = 5 }))
         assert.is_nil(Types.sanitizeMarketRow("junk"))
+    end)
+
+    it("sanitizes item rows: listing price, merged-listing quantity, owner count", function()
+        -- Grouped shape (the cached separateOwnerItems=false view): the own
+        -- 29g 98s listing rides in a row with two foreign sellers. The old
+        -- stack division turned this row into "9g 99s 33c".
+        local merged = Types.sanitizeItemRow({
+            auctionID = 195700001,
+            itemKey = { itemID = 38398, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 },
+            quantity = 3,
+            buyoutAmount = 299800,
+            containsOwnerItem = true,
+            totalNumberOfOwners = 3,
+            owners = { "player", "A", "B" },
+        })
+        assert.is_not_nil(merged)
+        ---@cast merged ItemRow
+        assert.equals(299800, merged.unitPrice)
+        assert.equals(3, merged.quantity)
+        assert.equals(3, merged.ownersCount)
+        assert.is_true(merged.isOwn)
+        -- Per-listing shape: one listing, one unit.
+        local single = Types.sanitizeItemRow({
+            auctionID = 195700002,
+            itemKey = { itemID = 38398, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 },
+            quantity = 1,
+            buyoutAmount = 299900,
+            containsOwnerItem = false,
+            totalNumberOfOwners = 1,
+            owners = { "C" },
+        })
+        assert.is_not_nil(single)
+        ---@cast single ItemRow
+        assert.equals(299900, single.unitPrice)
+        assert.equals(1, single.ownersCount)
+        assert.is_false(single.isOwn)
+        -- a bid-only listing (buyoutAmount nilable) is kept with no unit price
+        local bidOnly = Types.sanitizeItemRow({ auctionID = 195700003, quantity = 1, minBid = 100 })
+        assert.is_not_nil(bidOnly)
+        ---@cast bidOnly ItemRow
+        assert.is_nil(bidOnly.unitPrice)
+        assert.is_nil(Types.sanitizeItemRow({ auctionID = 1, quantity = 0, buyoutAmount = 5 }))
+        assert.is_nil(Types.sanitizeItemRow("junk"))
     end)
 
     it("formats money", function()

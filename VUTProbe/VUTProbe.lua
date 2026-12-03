@@ -297,7 +297,9 @@ local function cmdQueueItem()
     for i = 1, num do
         local ok, row = pcall(C_AuctionHouse.GetItemSearchResultInfo, lastItemKey, i)
         if ok and type(row) == "table" then
-            local unit = row.quantity > 0 and math.floor(row.buyoutAmount / row.quantity + 0.5) or row.buyoutAmount
+            -- One unit per item auction: buyoutAmount IS the price; quantity
+            -- counts the same-price listings merged into the row.
+            local unit = row.buyoutAmount
             cheapest = cheapest or unit
             local own = ""
             if row.containsOwnerItem then
@@ -305,12 +307,12 @@ local function cmdQueueItem()
                 own = " <= OWN"
             end
             emit(
-                ("  [%d] auctionID=%s unit=%s qty=%s owners=%s%s"):format(
+                ("  [%d] auctionID=%s price=%s listings=%s owners=%s%s"):format(
                     i,
                     serialize(row.auctionID, 1),
                     serialize(unit, 1),
                     serialize(row.quantity, 1),
-                    serialize(row.owners, 2),
+                    serialize(row.totalNumberOfOwners, 1),
                     own
                 )
             )

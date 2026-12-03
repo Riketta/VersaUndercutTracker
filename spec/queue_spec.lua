@@ -3,9 +3,12 @@
 --     within a tier ("last placed sells first" - the delivered order IS the
 --     buy order, no reversal);
 --   * rows can merge several owners; own units ride inside via ownUnits;
---   * item rows are per-listing with per-unit prices derived from totals;
+--   * item rows are single-unit listings priced by buyoutAmount (never
+--     divided; a row's quantity counts the same-price listings merged into
+--     it - the grouped shape the client caches from separateOwnerItems=false);
 --   * item display order = delivered row order, and buyers buy top-down, so
---     the position inside the cheapest tier is the delivered index.
+--     the position inside the cheapest tier is the delivered index; foreign
+--     co-tenants of a merged own row count as ahead (order unknowable).
 
 local Queue = require("VersaUndercutTracker.domain.queue")
 
@@ -52,13 +55,13 @@ describe("domain queue", function()
         assert.equals(4, verdict.by)
     end)
 
-    it("item verdicts: first / tied / undercut from per-listing rows", function()
-        local function irow(unit, own, qty)
+    it("item verdicts: first / tied / undercut from single-unit listings", function()
+        local function irow(unit, own, qty, owners)
             return {
                 auctionID = unit,
                 unitPrice = unit,
-                buyoutTotal = unit,
                 quantity = qty or 1,
+                ownersCount = owners or 1,
                 isOwn = own == true,
             }
         end
@@ -71,16 +74,51 @@ describe("domain queue", function()
         assert.equals(1, tied.tiedCount)
         assert.equals(1, tied.rowsAhead)
         assert.equals(1, tied.unitsAhead)
-        -- stacked listing ahead: one row, its whole quantity sells first
+        assert.is_false(tied.merged)
+        -- merged row ahead: several same-price listings in one row, all sell first
         local stacked = Queue.item({ irow(17700, false, 20), irow(17700, true) })
         assert.equals("TIED", stacked.state)
-        assert.equals(1, stacked.rowsAhead)
+        assert.equals(20, stacked.rowsAhead)
         assert.equals(20, stacked.unitsAhead)
         local under = Queue.item({ irow(15000), irow(17700, true) })
         assert.equals("UNDERCUT", under.state)
         assert.equals(2700, under.by)
         assert.equals(1, under.cheaperCount)
         assert.equals("GONE", Queue.item({}).state)
+    end)
+
+    it("item verdicts: grouped rows price listings, never stacks, and shared rows are never first", function()
+        local function irow(unit, own, qty, owners)
+            return {
+                auctionID = unit + (own and 1 or 0),
+                unitPrice = unit,
+                quantity = qty or 1,
+                ownersCount = owners or 1,
+                isOwn = own == true,
+            }
+        end
+        -- 2026-12 Shifting Cloak dump: the own 29g 98s listing merged into a
+        -- 3-seller row, a 7-listing 29g 99s row below. The old stack division
+        -- read 29.98g/3 and 29.99g/7 and cried UNDERCUT by 5g 70s 90c.
+        local cloak = Queue.item({ irow(299800, true, 3, 3), irow(299900, false, 7, 4) })
+        assert.equals("TIED", cloak.state)
+        assert.equals(299800, cloak.ownMin)
+        assert.equals(299800, cloak.cheapest)
+        assert.equals(2, cloak.tiedCount)
+        assert.equals(2, cloak.rowsAhead)
+        assert.equals(2, cloak.unitsAhead)
+        assert.is_true(cloak.merged)
+        -- own share known from the owned lots: two own lots + one foreign seller
+        cloak = Queue.item({ irow(299800, true, 3, 2) }, { [299800] = 2 })
+        assert.equals(1, cloak.rowsAhead)
+        assert.equals(1, cloak.tiedCount)
+        -- the seller's own lots alone (one owner) merge too: still first
+        assert.equals("FIRST", Queue.item({ irow(299800, true, 2, 1) }).state)
+        -- cheaper listings count listings, not rows
+        local deep = Queue.item({ irow(29000, false, 5), irow(299800, true) })
+        assert.equals("UNDERCUT", deep.state)
+        assert.equals(5, deep.cheaperCount)
+        assert.equals(299800 - 29000, deep.by)
     end)
 
     it("lot positions: each own row verdicts from the foreign rows above it", function()
@@ -109,31 +147,31 @@ describe("domain queue", function()
 
     it("lot positions: own lots are never competition", function()
         local pos = Queue.lotPositions({
-            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, isOwn = true },
-            { auctionID = 2, unitPrice = 954, quantity = 10, ownUnits = 10, isOwn = true },
+            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, ownersCount = 1, isOwn = true },
+            { auctionID = 2, unitPrice = 954, quantity = 10, ownUnits = 10, ownersCount = 1, isOwn = true },
         })
         -- own newer lot above own older lot, nothing foreign: both first
         assert.equals("FIRST", pos[1].state)
         assert.equals("FIRST", pos[2].state)
         -- a lot priced above a cheaper OWN lot is not undercut either
         pos = Queue.lotPositions({
-            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, isOwn = true },
-            { auctionID = 2, unitPrice = 960, quantity = 40, ownUnits = 40, isOwn = true },
+            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, ownersCount = 1, isOwn = true },
+            { auctionID = 2, unitPrice = 960, quantity = 40, ownUnits = 40, ownersCount = 1, isOwn = true },
         })
         assert.equals("FIRST", pos[2].state)
         -- ...but a foreign row between them undercuts only the upper lot
         pos = Queue.lotPositions({
-            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, isOwn = true },
-            { auctionID = 3, unitPrice = 957, quantity = 10, ownUnits = 0, isOwn = false },
-            { auctionID = 2, unitPrice = 960, quantity = 40, ownUnits = 40, isOwn = true },
+            { auctionID = 1, unitPrice = 954, quantity = 40, ownUnits = 40, ownersCount = 1, isOwn = true },
+            { auctionID = 3, unitPrice = 957, quantity = 10, ownUnits = 0, ownersCount = 1, isOwn = false },
+            { auctionID = 2, unitPrice = 960, quantity = 40, ownUnits = 40, ownersCount = 1, isOwn = true },
         })
         assert.equals("FIRST", pos[1].state)
         assert.equals("UNDERCUT", pos[2].state)
         assert.equals(3, pos[2].by)
         -- merged own row: only its foreign part competes with the lot below
         pos = Queue.lotPositions({
-            { auctionID = 1, unitPrice = 954, quantity = 60, ownUnits = 10, isOwn = true },
-            { auctionID = 2, unitPrice = 954, quantity = 20, ownUnits = 20, isOwn = true },
+            { auctionID = 1, unitPrice = 954, quantity = 60, ownUnits = 10, ownersCount = 1, isOwn = true },
+            { auctionID = 2, unitPrice = 954, quantity = 20, ownUnits = 20, ownersCount = 1, isOwn = true },
         })
         assert.equals("FIRST", pos[1].state)
         assert.equals("TIED", pos[2].state)
@@ -141,8 +179,14 @@ describe("domain queue", function()
     end)
 
     it("lot positions: item listings by display order, foreign ties above, unsorted higher rows ignored", function()
-        local function irow(id, unit, own, qty)
-            return { auctionID = id, unitPrice = unit, buyoutTotal = unit, quantity = qty or 1, isOwn = own == true }
+        local function irow(id, unit, own, qty, owners)
+            return {
+                auctionID = id,
+                unitPrice = unit,
+                quantity = qty or 1,
+                ownersCount = owners or 1,
+                isOwn = own == true,
+            }
         end
         local pos = Queue.lotPositions({
             irow(7, 25000, false), -- higher-priced row displayed above: not competition
@@ -154,9 +198,23 @@ describe("domain queue", function()
         assert.equals("TIED", pos[2].state)
         assert.equals(1, pos[2].rowsAhead)
         assert.equals(1, pos[2].unitsAhead)
+        -- merged foreign row above: 20 same-price listings, all of them ahead
         pos = Queue.lotPositions({ irow(5, 17700, false, 20), irow(2, 17700, true) })
         assert.equals("TIED", pos[2].state)
-        assert.equals(1, pos[2].rowsAhead)
+        assert.equals(20, pos[2].rowsAhead)
         assert.equals(20, pos[2].unitsAhead)
+        -- grouped own row: its foreign co-tenants count as ahead (order unknowable)
+        pos = Queue.lotPositions({ irow(9, 17700, true, 3, 3) })
+        assert.equals("TIED", pos[9].state)
+        assert.equals(2, pos[9].rowsAhead)
+        assert.equals(2, pos[9].unitsAhead)
+        assert.is_true(pos[9].merged)
+        -- own share from the owned lots: three own lots + one foreign seller
+        pos = Queue.lotPositions({ irow(9, 17700, true, 4, 2) }, { [17700] = 3 })
+        assert.equals("TIED", pos[9].state)
+        assert.equals(1, pos[9].unitsAhead)
+        -- the seller's lots alone: first
+        pos = Queue.lotPositions({ irow(9, 17700, true, 2, 1) })
+        assert.equals("FIRST", pos[9].state)
     end)
 end)

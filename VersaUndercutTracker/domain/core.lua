@@ -598,8 +598,24 @@ function Core:onItemRows(itemKey)
         return
     end
     local rows = self.marketPort:readItemRows(itemKey)
-    self:applyVerdict(keyString, itemKey.itemID, Queue.item(rows))
-    self:applyLotPositions(rows, keyString, itemKey.itemID)
+    local ownAtPrice = self:ownLotsAtPrice(keyString)
+    self:applyVerdict(keyString, itemKey.itemID, Queue.item(rows, ownAtPrice))
+    self:applyLotPositions(rows, keyString, itemKey.itemID, ownAtPrice)
+end
+
+--- Own lots of one key counted per unit price: the own share of merged item
+--- rows (the grouped shape carries no numOwnerItems; ItemSearchResultInfo has
+--- no such field).
+---@param keyString string
+---@return table<number, number> unit price -> own lot count
+function Core:ownLotsAtPrice(keyString)
+    local out = {}
+    for _, lot in ipairs(self.ownlist:activeLots()) do
+        if lot.keyString == keyString and lot.unitPrice ~= nil then
+            out[lot.unitPrice] = (out[lot.unitPrice] or 0) + 1
+        end
+    end
+    return out
 end
 
 --- Stores the per-lot market positions of one key, replacing the previous
@@ -609,18 +625,51 @@ end
 ---@param rows table[] sanitized rows in delivered order
 ---@param keyString string market key (bare for commodities, full for items)
 ---@param itemID number
-function Core:applyLotPositions(rows, keyString, itemID)
+---@param ownAtPrice table<number, number>|nil item keys: unit price -> own lot count
+function Core:applyLotPositions(rows, keyString, itemID, ownAtPrice)
     local now = self.clock:now()
     for auctionID, pos in pairs(self.lotPositions) do
         if pos.keyString == keyString then
             self.lotPositions[auctionID] = nil
         end
     end
-    for auctionID, pos in pairs(Queue.lotPositions(rows)) do
+    for auctionID, pos in pairs(Queue.lotPositions(rows, ownAtPrice)) do
         pos.at = now
         pos.keyString = keyString
         pos.itemID = itemID
         self.lotPositions[auctionID] = pos
+    end
+    if ownAtPrice ~= nil then
+        self:shareItemPositions(rows, keyString)
+    end
+end
+
+--- A grouped item row stands for every own lot at its price but carries one
+--- representative auctionID: a lot riding in a row keyed by another id (a
+--- foreign co-tenant's, or a sibling lot's) takes that row's position.
+---@param rows ItemRow[] sanitized rows in delivered order
+---@param keyString string
+function Core:shareItemPositions(rows, keyString)
+    local byPrice = {}
+    for _, row in ipairs(rows) do
+        if row.isOwn and row.unitPrice ~= nil then
+            local pos = self.lotPositions[row.auctionID]
+            if pos then
+                byPrice[row.unitPrice] = pos
+            end
+        end
+    end
+    for _, lot in ipairs(self.ownlist:activeLots()) do
+        if lot.keyString == keyString and self.lotPositions[lot.auctionID] == nil then
+            local pos = byPrice[lot.unitPrice]
+            if pos then
+                local copy = {}
+                for k, v in pairs(pos) do
+                    copy[k] = v
+                end
+                self.lotPositions[lot.auctionID] = copy
+            end
+        end
     end
 end
 
@@ -666,6 +715,7 @@ function Core:applyVerdict(keyString, itemID, verdict)
                 unitsAhead = verdict.unitsAhead,
                 rowsAhead = verdict.rowsAhead,
                 ownMin = verdict.ownMin,
+                merged = verdict.merged,
             }, label, nil)
         elseif verdict.state == "UNDERCUT" and (verdict.by or 0) > (prev.by or 0) then
             self:dispatch(
@@ -691,6 +741,7 @@ function Core:applyVerdict(keyString, itemID, verdict)
             unitsAhead = verdict.unitsAhead,
             rowsAhead = verdict.rowsAhead,
             ownMin = verdict.ownMin,
+            merged = verdict.merged,
         }, label, nil)
     elseif verdict.state == "FIRST" and prev and (prev.state == "UNDERCUT" or prev.state == "TIED") then
         self:dispatch("recovered", keyString, {}, label, nil)

@@ -51,5 +51,6 @@ Still nice to capture (optional):
    this; the event would be a bonus).
 2. **Item undercut shape** - alt posts an item cheaper than the circlet;
    click the circlet in the summary; `/vp queuei`.
-3. **Stacked item lot** - whether owned `buyoutAmount` is total or per-unit
-   for non-commodity stacks (commodities confirmed per-unit on Active rows).
+3. **Stacked item lot** - RESOLVED 2026-12 (AGENTS.md fact 10): item auctions
+   are single units, `buyoutAmount` is the listing price on owned rows and on
+   search rows alike; a search row's quantity counts merged same-price listings.

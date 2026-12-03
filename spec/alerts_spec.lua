@@ -46,6 +46,10 @@ describe("domain alerts", function()
             "[Bracers] tied at market min 6g 33s - 2 listings sell before yours",
             Alerts.text("tied", "Bracers", { ownMin = 63300, rowsAhead = 2, unitsAhead = 2 })
         )
+        assert.equals(
+            "[Cloak] tied at market min 29g 98s - 2 listing(s) at your price, order unknown",
+            Alerts.text("tied", "Cloak", { ownMin = 299800, rowsAhead = 2, unitsAhead = 2, merged = true })
+        )
         assert.equals("[Herb] sold 11 for 1g 4s 94c", Alerts.text("sold", "Herb", { quantity = 11, gold = 10494 }))
         assert.equals("[Herb] sold 11", Alerts.text("sold", "Herb", { quantity = 11 }))
         assert.equals("[Herb] expired - relist?", Alerts.text("expired", "Herb", {}))

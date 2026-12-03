@@ -34,12 +34,15 @@ AuctiMogger's fork evidence on the same build):
    Auctions-tab cancel path reads `itemSearchResultInfo.auctionID` for own
    ITEM rows too (`Blizzard_AuctionHouseAuctionsFrame.lua`,
    OnItemSearchResultSelected -> SelectAuction) - per-lot verdicts
-   (`Queue.lotPositions`) match market rows to owned lots by auctionID.
+   (`Queue.lotPositions`) match market rows to owned lots by auctionID in the
+   per-listing shape (grouped item rows expand by price instead - fact 10).
 3. **Owned list** (`GetOwnedAuctionInfo`): `status 0=Active, 1=Sold`; the
    status-1 rows are a per-sale LEDGER (qty + gold; `buyoutAmount = qty x
    unit price` there), can repeat an auctionID, and vanish eventually.
    ACTIVE commodity rows carry the UNIT price in `buyoutAmount` (verified:
-   60-lot at 954). Row order is unstable between queries. `GetOwnedAuctionTypes`
+   60-lot at 954); ACTIVE item rows carry the LISTING price there too - an
+   item auction is one unit (fact 10), never a stack total. Row order is
+   unstable between queries. `GetOwnedAuctionTypes`
    ACTIVE keys only. The ledger SURVIVES reloads server-side: the first
    FULL owned snapshot (`HasFullOwnedAuctionResults`) of a session baselines it
    silently (no replay of pre-session sales as alerts; only growth after the
@@ -123,14 +126,42 @@ AuctiMogger's fork evidence on the same build):
    or that same-frame bursts trip the limiter regardless of rate - the
    adaptive slowdown stays the safety valve either way.
 
+10. **Item prices and row shapes** (pinned 2026-12 from the client's own UI
+    code in the 1.60.1.70790 dump plus the in-game Shifting Cloak case): every
+    ITEM auction is ONE unit. Blizzard's item sell frame posts a quantity as
+    one auction per unit (`AUCTION_MULTISELL_UPDATE`; `GetTotalPrice =
+    quantity x price`, its price inputs are per item) and the Auctions summary
+    prints `x N` only for quantity > 1. Hence `ItemSearchResultInfo.buyoutAmount`
+    IS the listing price (= per-unit price: the Buyout column prints it raw,
+    the Sell frame's cheapest-entry comparison uses it raw) and an owned ITEM
+    lot's `buyoutAmount` is its price. A search row's `quantity` counts the
+    same-price LISTINGS merged into the row (the UI prints it only when > 1):
+    1 in the per-listing shape, several sellers' listings in the GROUPED shape
+    (separateOwnerItems=false). The held results VUT refreshes can be in
+    either shape - the Sell tab's price lookup creates the cache grouped, the
+    Auctions tab's own query per-listing, and `RefreshItemSearchResults`
+    keeps the shape it finds. In the grouped shape the own listing rides
+    INSIDE a merged row (`containsOwnerItem`, `totalNumberOfOwners` > 1; item
+    rows have no `numOwnerItems`): the core annotates the own share from the
+    owned lots (`Core:ownLotsAtPrice`), foreign co-tenants count as ties
+    AHEAD (their order is unknowable - never FIRST on a shared row; wording
+    "N listing(s) at your price, order unknown"), and the row's auctionID is
+    only a representative, so the position is handed to every own lot at that
+    price (`Core:shareItemPositions`). Before this was pinned VUT divided
+    `buyoutAmount` by `quantity`: a 29g 98s lot in a 3-seller row read as
+    "yours 9g 99s 33c" against a 7-listing 29g 99s row read as "market 4g 28s
+    43c" - a phantom undercut.
+
 Still to verify in game: whether the `auto` cancel path (dialog + scripted
 Accept inside one click) executes like the manual Accept; several
 `CancelAuction` calls inside ONE hardware event (`/vut set cancelbatch N`
 then one click - server throttle unknown; whether a blocked cancel surfaces
 as a pcall error - the core also flags unconfirmed requests after 8 s);
 what trips the limiter at low send rates (drops seen while VUT sent 17/min:
-the shared budget or same-frame bursts - fact 9); stacked ITEM lot `buyoutAmount`
-total-vs-unit; `COMMODITY_PURCHASED` seller-side payload (the ledger already
+the shared budget or same-frame bursts - fact 9); whether a grouped item
+row's `auctionID` is the own lot's or a foreign co-tenant's (handled either
+way - fact 10; a `/vp queuei` dump of a multi-seller item row would pin it);
+`COMMODITY_PURCHASED` seller-side payload (the ledger already
 covers sales). VERIFIED 2026-11: `RefreshItemSearchResults` from script
 answers for HELD keys only (the held-results cache is wiped on reload; the
 core picks the path per beat).
@@ -296,7 +327,8 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   `Core:cancelUndercut` cancels up to `cancelBatch` (default 1) planned lots
   per hardware event - every active lot whose OWN market position is not
   first (`Queue.lotPositions`: UNDERCUT when a foreign row is cheaper, TIED
-  when foreign units/listings at the same price sit above the lot; the
+  when foreign units/listings at the same price sit above the lot or share
+  the merged row it rides in (grouped item shape, fact 10); the
   seller's own lots never count as competition, so a lot behind a newer own
   lot or priced above a cheaper own lot stays). A key whose best lot is not
   first has no first lot at all; a FIRST key can still hide lots that fell
