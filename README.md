@@ -29,6 +29,10 @@ and toast channels.
   them back. Drops are announced in chat (`[Auction House] throttled VUT -
   N drop(s) in the last minute, scans slowed xM`; `/vut channel throttle.chat
   off` silences) and shown in `/vut status`.
+- **Send budget**: the house takes roughly 60-80 actions a minute (cancels
+  included). VUT keeps its own traffic inside that room: never two messages
+  in the same frame, at most 80 a minute, and a scan that has no slot waits
+  its turn instead of competing with your clicks - cancels always go first.
 - **Cancel button** (left of the pause toggle in the auction house title
   strip): cancels every own lot that is not first in queue - judged per lot:
   undercut by a foreign row, or tied behind foreign units/listings at the

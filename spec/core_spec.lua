@@ -4,6 +4,7 @@ require("VersaUndercutTracker.domain.ownlist")
 require("VersaUndercutTracker.domain.queue")
 require("VersaUndercutTracker.domain.cancel")
 require("VersaUndercutTracker.domain.alerts")
+require("VersaUndercutTracker.domain.pacer")
 local Core = require("VersaUndercutTracker.domain.core")
 
 local function makeRow(unitPrice, quantity, ownUnits, auctionID)
@@ -63,6 +64,7 @@ describe("domain core", function()
             full = true,
             refresh = function(self)
                 self.refreshes = self.refreshes + 1
+                return true
             end,
             hasFull = function(self)
                 return self.full
@@ -503,6 +505,9 @@ describe("domain core", function()
             ownedRecord(178228136, 1, 0, { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false }),
         }
         core:onOwnedUpdated()
+        -- the AH-open owned query went out this instant; the timer's first
+        -- beat lands seconds later in game - model that
+        clock.t = clock.t + 1
         -- held key (e.g. results cached this session): silent script refresh
         core:beatItems()
         assert.equals(10123, market.refreshed)
@@ -520,6 +525,7 @@ describe("domain core", function()
         market.clickItemScan = function(self, itemID)
             self.clicked = itemID
         end
+        clock.t = clock.t + 1
         core:beatItems()
         assert.equals(10123, market.clicked)
         assert.equals("seed", core.itemProbe.state)
@@ -537,6 +543,7 @@ describe("domain core", function()
         core:onAhOpen()
         owned.records = { ownedRecord(178364562, 60, 0) }
         core:onOwnedUpdated()
+        clock.t = clock.t + 1
         core:beatCommodities()
         assert.equals(13935, core.lastCommodityQuery.itemID)
         market.rowsByItem = { [13935] = { makeRow(954, 3), makeRow(954, 60, 60) } }
@@ -552,6 +559,7 @@ describe("domain core", function()
         core:onAhOpen()
         owned.records = { ownedRecord(178364562, 60, 0) }
         core:onOwnedUpdated()
+        clock.t = clock.t + 1
         core:beatCommodities()
         assert.equals(1, #market.commodityQueries)
         core:onThrottleDrop()
@@ -761,26 +769,34 @@ describe("domain core", function()
         assert.equals("direct", core:status().cancelMode)
     end)
 
-    it("event-driven owned refreshes coalesce; beats force a send", function()
+    it("one owned channel: events coalesce into the beat, a cancel run starves the push", function()
         core:onAhOpen()
         local sent = owned.refreshes
-        core:refreshOwned(false)
-        assert.equals(sent, owned.refreshes)
-        clock.t = clock.t + 0.6
-        core:onCanceledHint()
-        assert.equals(sent + 1, owned.refreshes)
-        -- a cancel sends nothing beside itself: the push is what pulls the
-        -- snapshot, and the hints right behind it ride on that answer
-        seedCancelPlan()
-        clock.t = clock.t + 0.6
-        sent = owned.refreshes
-        core:cancelUndercut()
-        assert.equals(sent, owned.refreshes)
-        core:onCanceledHint()
-        assert.equals(sent + 1, owned.refreshes)
+        -- inside the owned interval an event adds nothing: the beat carries it
         core:onExpiredHint(3)
+        assert.equals(sent, owned.refreshes)
+        clock.t = clock.t + 2
+        -- outside a run an event sends at once (through the gate)
+        core:onCommodityPurchased(13935, 5)
         assert.equals(sent + 1, owned.refreshes)
-        core:beatOwned()
+        -- a cancel run: the push, hints and purchases all wait, the beat lands
+        -- the truth - a 1 s run used to push ~120-140 sends/min
+        seedCancelPlan()
+        clock.t = clock.t + 2
+        sent = owned.refreshes
+        assert.equals(1, core:cancelUndercut().requested)
+        assert.equals(sent, owned.refreshes)
+        clock.t = clock.t + 0.6
+        core:onCanceledHint()
+        core:onExpiredHint(3)
+        core:onCommodityPurchased(13935, 5)
+        assert.equals(sent, owned.refreshes)
+        clock.t = clock.t + 2.4
+        assert.is_true(core:beatOwned())
+        assert.equals(sent + 1, owned.refreshes)
+        -- no run anymore: the push pulls a snapshot again
+        clock.t = clock.t + 2
+        core:onCanceledHint()
         assert.equals(sent + 2, owned.refreshes)
     end)
 
@@ -790,6 +806,7 @@ describe("domain core", function()
             ownedRecord(178228136, 1, 0, { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false }),
         }
         core:onOwnedUpdated()
+        clock.t = clock.t + 1
         core:beatItems()
         assert.equals(10123, market.refreshed)
         market.refreshed = nil
@@ -799,6 +816,90 @@ describe("domain core", function()
         clock.t = clock.t + 1
         core:beatItems()
         assert.equals(10123, market.refreshed)
+    end)
+
+    it("sends never pair up: a beat inside the gap is held and says when to return", function()
+        core:onAhOpen()
+        owned.records = {
+            ownedRecord(178364562, 60, 0),
+            ownedRecord(178228136, 1, 0, { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false }),
+        }
+        core:onOwnedUpdated()
+        -- the AH-open owned query went out this instant: nothing follows
+        -- inside the gap, and a held beat reports the delay
+        local sent, retryAfter = core:beatCommodities()
+        assert.is_false(sent)
+        assert.equals(0.5, retryAfter)
+        assert.equals(0, #market.commodityQueries)
+        sent, retryAfter = core:beatItems()
+        assert.is_false(sent)
+        assert.equals(0.5, retryAfter)
+        clock.t = clock.t + 0.5
+        assert.is_true(core:beatCommodities())
+        assert.equals(1, #market.commodityQueries)
+        -- the item beat now sits inside the commodity send's gap
+        sent, retryAfter = core:beatItems()
+        assert.is_false(sent)
+        assert.equals(0.5, retryAfter)
+        clock.t = clock.t + 0.5
+        assert.is_true(core:beatItems())
+        assert.equals(10123, market.refreshed)
+    end)
+
+    it("yield order: the item rotation waits behind a held commodity beat", function()
+        core:onAhOpen()
+        owned.records = {
+            ownedRecord(178364562, 60, 0),
+            ownedRecord(178228136, 1, 0, { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false }),
+        }
+        core:onOwnedUpdated()
+        assert.is_false((core:beatCommodities()))
+        assert.is_false((core:beatItems()))
+        clock.t = clock.t + 0.5
+        -- the item beat asks first, but the commodity beat is waiting: yield
+        assert.is_false((core:beatItems()))
+        assert.is_nil(market.refreshed)
+        assert.is_true((core:beatCommodities()))
+        assert.equals(1, #market.commodityQueries)
+        -- then its own turn, behind the commodity send's gap
+        assert.is_false((core:beatItems()))
+        clock.t = clock.t + 0.5
+        assert.is_true((core:beatItems()))
+        assert.equals(10123, market.refreshed)
+    end)
+
+    it("the budget waits, never drops: a beat over the cap goes out when a slot frees", function()
+        core:onAhOpen()
+        owned.records = { ownedRecord(178364562, 60, 0) }
+        core:onOwnedUpdated()
+        -- a busy minute: the open query plus 79 more sends inside the window
+        for _ = 1, 79 do
+            core.pacer:record("cancel", clock.t)
+        end
+        assert.equals(80, core:status().throttle.sent)
+        clock.t = clock.t + 1
+        local sent, retryAfter = core:beatCommodities()
+        assert.is_false(sent)
+        assert.equals(59, retryAfter)
+        assert.equals(0, #market.commodityQueries)
+        -- the timer keeps re-checking at the cadence; once the window slides
+        -- the same beat goes out
+        clock.t = clock.t + 60
+        assert.is_true(core:beatCommodities())
+        assert.equals(1, #market.commodityQueries)
+    end)
+
+    it("beats give a just-issued cancel room; the owned beat retries instead of skipping a cycle", function()
+        seedCancelPlan()
+        clock.t = clock.t + 2
+        assert.equals(1, core:cancelUndercut().requested)
+        local sent, retryAfter = core:beatOwned()
+        assert.is_false(sent)
+        assert.equals(0.5, retryAfter)
+        assert.equals(1, owned.refreshes)
+        clock.t = clock.t + 0.5
+        assert.is_true(core:beatOwned())
+        assert.equals(2, owned.refreshes)
     end)
 
     it("skips stale verdicts while running, honors them while paused", function()
@@ -1081,12 +1182,13 @@ describe("domain core", function()
         core:beatCommodities()
         assert.equals(queries, #market.commodityQueries)
         assert.equals(2, core:status().throttle.sent)
-        -- the push confirms: it pulls the snapshot and the beats resume
+        -- the push confirms without an owned query (inside the cancel run the
+        -- beat carries the truth) and the beats resume
         core:onCanceledHint()
-        assert.equals(3, core:status().throttle.sent)
+        assert.equals(2, core:status().throttle.sent)
         core:beatCommodities()
         assert.equals(queries + 1, #market.commodityQueries)
-        assert.equals(4, core:status().throttle.sent)
+        assert.equals(3, core:status().throttle.sent)
     end)
 
     it("a click inside the debounce window after an issue is ignored without an echo", function()
@@ -1131,6 +1233,7 @@ describe("domain core", function()
         -- Blizzard's own cancel path: the post-hook argument is not an owned id
         core:markCancelRequested(999999)
         assert.equals(0, core:status().cancel.pending)
+        clock.t = clock.t + 1
         core:beatCommodities()
         assert.equals(1, #market.commodityQueries)
         assert.equals(3, core:status().cancel.count)

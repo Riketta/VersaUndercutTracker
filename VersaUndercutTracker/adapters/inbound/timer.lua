@@ -4,7 +4,9 @@
 -- Beats self-reschedule: every firing asks the core for its EFFECTIVE cadence
 -- (configured x throttle slowdown - see Core:cadence), so pacing adapts to the
 -- house's rate limit without a restart. Settings changes still restart the
--- chain through restart().
+-- chain through restart(). A beat that reports itself HELD (throttle window,
+-- cancel in flight, no send slot yet) is delayed, not dropped: it re-checks at
+-- the delay the core suggests, never longer than the cadence.
 
 local V = _G.VUT or {}
 _G.VUT = V
@@ -28,12 +30,16 @@ local SETTINGS_FIELD = {
     item = "itemRotationSeconds",
 }
 
+--- Lower bound for a retry: C_Timer is frame-based, a tighter loop only spins.
+local RETRY_FLOOR_SECONDS = 0.05
+
 ---@param self TimerDriver
 ---@param core table ControlPort implementor
 ---@param settings Settings
 ---@param name string beat name
 ---@param fn function the beat
-local function schedule(self, core, settings, name, fn)
+---@param retryAfter number|nil a held beat's suggested re-check delay
+local function schedule(self, core, settings, name, fn, retryAfter)
     if not self.running then
         return
     end
@@ -45,6 +51,11 @@ local function schedule(self, core, settings, name, fn)
     if seconds == nil or seconds <= 0 then
         seconds = 1
     end
+    -- A held beat re-checks between cadences (gaps close, windows lapse,
+    -- cancels get confirmed there) - but never past its own cadence.
+    if type(retryAfter) == "number" and retryAfter > 0 then
+        seconds = math.max(RETRY_FLOOR_SECONDS, math.min(seconds, retryAfter))
+    end
     self.live[name] = C_Timer.NewTimer(seconds, function()
         self.live[name] = nil
         -- A callback that raced stop() (AH closed) must neither run a beat
@@ -52,8 +63,11 @@ local function schedule(self, core, settings, name, fn)
         if not self.running then
             return
         end
-        fn()
-        schedule(self, core, settings, name, fn)
+        local sent, retry = fn()
+        if sent then
+            retry = nil
+        end
+        schedule(self, core, settings, name, fn, retry)
     end)
 end
 
@@ -63,13 +77,13 @@ function TimerDriver:start(core, settings)
     self:stop()
     self.running = true
     schedule(self, core, settings, "owned", function()
-        core:beatOwned()
+        return core:beatOwned()
     end)
     schedule(self, core, settings, "commodity", function()
-        core:beatCommodities()
+        return core:beatCommodities()
     end)
     schedule(self, core, settings, "item", function()
-        core:beatItems()
+        return core:beatItems()
     end)
 end
 

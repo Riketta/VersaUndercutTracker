@@ -110,13 +110,26 @@ AuctiMogger's fork evidence on the same build):
    the same API call) as the diagnostic/fallback path
    (`/vut cancel probe direct|popup|auto [id]`).
 
+9. **Budget** (user experience, 2026-12 - not probe-pinned): 60-100 AH
+   actions per minute run without throttling (assumed: every AH message
+   counts - search, owned query, cancel). VUT's own sends at the default
+   cadences: idle = owned 20 + commodity 30 + item 12 = 62/min; a cancel run
+   at the 1 s floor = 60 cancels + 20 owned = 80/min, the market beats held
+   for the whole run (`CANCEL_PAUSE_SECONDS` outlives the cadence) and the
+   push-driven owned query coalescing into the beat (before the pacer it
+   pushed the run to ~120-140/min). The
+   remainder is the UI's and co-resident addons'. Drops seen while VUT itself
+   sent only 17/min (in game, 2026-12) therefore mean the budget is SHARED
+   or that same-frame bursts trip the limiter regardless of rate - the
+   adaptive slowdown stays the safety valve either way.
+
 Still to verify in game: whether the `auto` cancel path (dialog + scripted
 Accept inside one click) executes like the manual Accept; several
 `CancelAuction` calls inside ONE hardware event (`/vut set cancelbatch N`
 then one click - server throttle unknown; whether a blocked cancel surfaces
 as a pcall error - the core also flags unconfirmed requests after 8 s);
-what the fork's effective AH message budget is (drops appear during idle
-scanning at the documented 100/min - the adaptive slowdown finds it); stacked ITEM lot `buyoutAmount`
+what trips the limiter at low send rates (drops seen while VUT sent 17/min:
+the shared budget or same-frame bursts - fact 9); stacked ITEM lot `buyoutAmount`
 total-vs-unit; `COMMODITY_PURCHASED` seller-side payload (the ledger already
 covers sales). VERIFIED 2026-11: `RefreshItemSearchResults` from script
 answers for HELD keys only (the held-results cache is wiped on reload; the
@@ -133,6 +146,7 @@ VersaUndercutTracker/          the addon folder (full name; TOC title is VUT)
     queue.lua                  match-order verdicts (commodity/item) + per-lot positions
     cancel.lua                 cancel plan: every lot not first -> ordered lots, cost, echo text
     alerts.lua                 severity map, cooldown gate, message text
+    pacer.lua                  AH send budget: gap, cap, yield (pure; cancels record, never ask)
     core.lua                   orchestration (driven beats, transitions)
   ports/                       @meta contract docs only (inbound/outbound)
   adapters/outbound/           ah_owned, ah_market, ah_cancel (pcall wraps of
@@ -227,9 +241,21 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
 - Poll cadences: owned 3 s, commodity rotation 2 s, item rotation 5 s
   (clamps 2..120 / 1..300 / 5..600).
   Rotation cost is 60/beat searches per minute TOTAL (constant in item
-  count; per-item latency = beat x owned items) against the 100/min cap
-  shared with the UI and co-resident addons; the throttle-drop backoff is
-  the safety valve.
+  count; per-item latency = beat x owned items) against the 60-100/min
+  budget (fact 9) shared with the UI and co-resident addons; the
+  throttle-drop backoff is the safety valve.
+- Send pacer (`domain/pacer.lua`): every non-cancel send asks first. GAP -
+  no two sends closer than 0.5 s (same-frame pairs are the burst the fork
+  drops); BUDGET - at most 80 sends per rolling 60 s, cancels INCLUDED (the
+  top of the "60-80 definitely OK" room; over it a send WAITS for a slot,
+  it never drops); YIELD - owned > commodity > item while a higher channel
+  is waiting for a slot. Cancels never ask (hardware-event bound, cannot be
+  delayed) but they record, so beats yield to them and never the reverse. A
+  held beat returns `false, retryAfter` and the timer driver reschedules it
+  at `min(retryAfter, cadence)` (floor 0.05 s) - delayed, not dropped. Idle
+  demand (62/min) never meets the cap; a 1 s cancel run sits exactly on it
+  (60 + 20). Phase 2 if ever needed: a poll loop inside the pacer with
+  priority ordering replaces the per-beat timers.
 - Adaptive pacing: every `AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED` skips
   channel beats and holds cancels for 1 s AND doubles all three beats
   (`Core:cadence()` = configured x slowdown, cap x8); a clean window of 20 s
@@ -241,9 +267,13 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   `status().throttle` (total, last-minute, VUT's own sends last-minute, age,
   slowdown) and announced through the bus as the `throttle` kind (chat,
   30 s cooldown).
-- Event-driven owned refreshes (cancel hints, expiry hints, purchases)
-  coalesce within 0.5 s (`Core:refreshOwned(false)`); beats and explicit
-  actions force a send.
+- One owned channel (`Core:requestOwned(source)`): `startup`/`open`/`resume`/
+  `scan` are baselines and explicit actions and send at once; the beat asks
+  the pacer and reports holds; pushes, expiry hints and purchases coalesce
+  into a 2 s owned interval and, inside a cancel run (3 s past the last
+  issue), into the beat - the push confirms the lot, the beat lands the
+  truth. Before this rule a 1 s run pushed ~120-140 sends/min (every push
+  sent its own owned query past a 0.5 s coalesce).
 - The `/run VUT.*` machine API and `/vut` slash share the console adapter;
   every settings write goes through `Config.coerce` on a candidate copy,
   mutates the shared table in place, persists, then restarts timers. Known

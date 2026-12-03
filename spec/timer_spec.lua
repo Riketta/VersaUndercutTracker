@@ -95,6 +95,33 @@ describe("timer driver (adaptive cadence)", function()
         assert.equals(8, timers[#timers].seconds)
     end)
 
+    it("a held beat is delayed, not dropped: it re-checks at the suggested delay", function()
+        local heldAfter = nil
+        core.beatCommodities = function()
+            beats.commodity = beats.commodity + 1
+            if heldAfter then
+                return false, heldAfter
+            end
+            return true
+        end
+        driver:start(core, settings)
+        local commodity = pending(timers)[2]
+        assert.equals(2, commodity.seconds)
+        heldAfter = 0.4
+        commodity.fn()
+        assert.equals(0.4, timers[#timers].seconds)
+        heldAfter = nil
+        timers[#timers].fn()
+        assert.equals(2, timers[#timers].seconds)
+        -- a suggested wait longer than the cadence never stretches the beat
+        heldAfter = 30
+        timers[#timers].fn()
+        assert.equals(2, timers[#timers].seconds)
+        heldAfter = 0.001
+        timers[#timers].fn()
+        assert.equals(0.05, timers[#timers].seconds)
+    end)
+
     it("stop cancels every pending beat and nothing fires afterwards", function()
         driver:start(core, settings)
         local live = pending(timers)

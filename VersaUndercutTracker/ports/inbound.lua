@@ -17,9 +17,9 @@
 ---@field onAhOpen fun(self: any)
 ---@field onAhClose fun(self: any)
 ---@field onThrottleDrop fun(self: any)
----@field beatOwned fun(self: any) owned-list refresh beat
----@field beatCommodities fun(self: any) commodity rotation beat
----@field beatItems fun(self: any) item channel beat
+---@field beatOwned fun(self: any): boolean, number|nil owned-list beat: sent, or held + retry delay (the timer retries sooner)
+---@field beatCommodities fun(self: any): boolean, number|nil commodity rotation beat: sent, or held + retry delay
+---@field beatItems fun(self: any): boolean, number|nil item channel beat: sent, or held + retry delay
 ---@field onOwnedUpdated fun(self: any) OWNED_AUCTIONS_UPDATED landed
 ---@field onCommodityRows fun(self: any, itemID: number) COMMODITY_SEARCH_RESULTS_UPDATED landed
 ---@field onCommodityReceived fun(self: any) COMMODITY_SEARCH_RESULTS_RECEIVED landed (payload-less: re-verdict the last query)
@@ -32,7 +32,7 @@
 ---@field resume fun(self: any)
 ---@field scanNow fun(self: any)
 ---@field cadence fun(self: any): {owned: number, commodity: number, item: number} effective beat seconds (configured x throttle slowdown)
----@field refreshOwned fun(self: any, force: boolean|nil): boolean owned refresh, event-driven calls coalesced
+---@field requestOwned fun(self: any, source: string): boolean, number|nil one owned query channel: startup/open/resume/scan send at once, events coalesce into the beat, the beat reports holds
 ---@field testAlert fun(self: any, kind: string)
 ---@field status fun(self: any): table
 ---@field planCancel fun(self: any, withCosts: boolean|nil): CancelPlan the lots a Cancel click would cancel

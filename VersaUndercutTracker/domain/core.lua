@@ -12,6 +12,7 @@ local Queue = V.domain.Queue
 local Alerts = V.domain.Alerts
 local OwnList = V.domain.OwnList
 local Cancel = V.domain.Cancel
+local Pacer = V.domain.Pacer
 
 --- The core: driven beats + transitions over the outbound ports. The
 --- method set doubles as the ControlPort contract (ports/inbound.lua).
@@ -42,11 +43,11 @@ local Cancel = V.domain.Cancel
 ---@field throttleStamps number[] drop stamps inside the display window
 ---@field lastDropAt number|nil restarts the clean window that decays the slowdown
 ---@field slowdown number beat multiplier: configured cadence x this (1 = none)
----@field lastOwnedRefreshAt number|nil coalescing stamp
+---@field lastOwnedSendAt number|nil stamp of the last owned query, whatever asked for it
 ---@field lastCancelIssuedAt number|nil pacing floor between issued cancels
 ---@field lastCancelSkip table|nil {reason: string, at: number}: the last held-click echo
 ---@field dropSeenSinceCancel boolean a throttle drop landed while a cancel was pending
----@field sendStamps number[] session-seconds of every message VUT sent (window)
+---@field pacer Pacer the AH message budget: gap, cap, yield
 local Core = {}
 Core.__index = Core
 
@@ -65,10 +66,18 @@ local THROTTLE_BACKOFF_SECONDS = 1
 local SLOWDOWN_MAX = 8
 local SLOWDOWN_CLEAN_SECONDS = 20
 local THROTTLE_WINDOW_SECONDS = 60
---- Event-driven owned refreshes coalesce into this window: a cancel, its
---- AUCTION_CANCELED hint and a purchase land within a few hundred ms and
---- each would spend a message against the shared budget.
-local OWNED_REFRESH_MIN_SECONDS = 0.5
+--- One owned channel: the beat, the cancel push, expiry hints and purchase
+--- events all file the same request, and no two owned queries go out closer
+--- than this whatever asked (the beat is 3 s, so only events ever coalesce).
+local OWNED_MIN_SECONDS = 2
+--- A cancel "run" - cancels flowing at the click floor - lasts this long past
+--- the last issue. Inside it the push confirms the lot and the owned beat
+--- lands the truth, so event-driven owned requests would only spend budget
+--- (before this rule a 1 s run pushed ~120-140 sends/min).
+local CANCEL_RUN_SECONDS = 3
+--- How soon a held beat re-checks when nothing better is known (a cancel
+--- awaiting the house). At least the pacer's gap so a retry can pass it.
+local BEAT_RETRY_SECONDS = 0.6
 --- Cancel pacing against the house's rate limit: never issue inside the
 --- post-drop backoff, keep this floor between issued cancels. Observed: three
 --- of four ~1s-spaced cancels executed, the fourth was dropped under 33
@@ -130,11 +139,11 @@ function Core.new(deps)
         throttleStamps = {},
         lastDropAt = nil,
         slowdown = 1,
-        lastOwnedRefreshAt = nil,
+        lastOwnedSendAt = nil,
         lastCancelIssuedAt = nil,
         lastCancelSkip = nil,
         dropSeenSinceCancel = false,
-        sendStamps = {},
+        pacer = deps.pacer or Pacer.new(),
     }, Core)
 end
 
@@ -191,13 +200,13 @@ end
 --- the AH-open update stream. If the pre-AH query is refused, the AH-open
 --- refresh is the fallback baseline moment.
 function Core:onStartup()
-    self:refreshOwned(true)
+    self:requestOwned("startup")
 end
 
 function Core:onAhOpen()
     self.sessionOpen = true
     self.itemProbe = { state = "unknown", at = 0, itemID = nil }
-    self:refreshOwned(true)
+    self:requestOwned("open")
 end
 
 function Core:onAhClose()
@@ -262,52 +271,73 @@ function Core:cadence()
     }
 end
 
---- Counts one message sent to the house (owned/commodity/item queries,
---- cancels) so status() can show VUT's own rate next to the drop count.
-function Core:recordSend()
-    self.sendStamps[#self.sendStamps + 1] = self.clock:now()
+--- Counts a cancel issued to the house: cancels never ask the pacer (they
+--- cannot be delayed) but they spend its budget. Owned/commodity/item sends
+--- record themselves where they go out.
+function Core:recordCancelSend()
+    self.pacer:record("cancel", self.clock:now())
 end
 
---- Messages VUT sent inside the display window; prunes the stamps it passes.
+--- Messages VUT sent inside the display window (status().throttle.sent).
 ---@param now number
 ---@return number
 function Core:recentSends(now)
-    local keep = {}
-    local recent = 0
-    for _, at in ipairs(self.sendStamps) do
-        if (now - at) <= THROTTLE_WINDOW_SECONDS then
-            recent = recent + 1
-            keep[#keep + 1] = at
-        end
-    end
-    self.sendStamps = keep
-    return recent
+    return self.pacer:recent(now)
 end
 
---- Owned refresh with coalescing: event-driven callers (cancel hints,
---- purchases, expiry hints) within OWNED_REFRESH_MIN_SECONDS of the last
---- send ride on that answer instead of spending another message. Beats and
---- explicit actions force a send.
----@param force boolean|nil
+--- A cancel "run" (cancels flowing at the click floor) is live this long
+--- past the last issue.
+---@param now number
+---@return boolean
+function Core:cancelRunActive(now)
+    local at = self.lastCancelIssuedAt
+    return at ~= nil and (now - at) < CANCEL_RUN_SECONDS
+end
+
+--- One owned query channel. `startup`/`open`/`resume`/`scan` are baselines
+--- and explicit actions: they send at once. Everything else files a request:
+--- inside the owned interval it rides on the next query, inside a cancel run
+--- the beat (not the push) carries it, and the send itself asks the pacer.
+--- Only the BEAT reports a hold - the timer retries it; events merge into it.
+---@param source string startup|open|resume|scan|beat|hint|push|purchase
 ---@return boolean sent
-function Core:refreshOwned(force)
+---@return number? retryAfter
+function Core:requestOwned(source)
     local now = self.clock:now()
-    if not force and self.lastOwnedRefreshAt and (now - self.lastOwnedRefreshAt) < OWNED_REFRESH_MIN_SECONDS then
-        return false
+    local forced = source == "startup" or source == "open" or source == "resume" or source == "scan"
+    if not forced then
+        local since = self.lastOwnedSendAt and (now - self.lastOwnedSendAt)
+        if since and since < OWNED_MIN_SECONDS then
+            return false
+        end
+        if source ~= "beat" and self:cancelRunActive(now) then
+            return false
+        end
+        local ok, retryAfter = self.pacer:allowed("owned", now)
+        if not ok then
+            if source == "beat" then
+                self.pacer:hold("owned")
+                return false, retryAfter
+            end
+            return false
+        end
     end
-    self.lastOwnedRefreshAt = now
-    self:recordSend()
+    self.pacer:record("owned", now)
+    self.lastOwnedSendAt = now
     return self.ownedPort:refresh() == true
 end
 
 -- ===== owned layer ============================================================
 
 --- Beat: refresh the owned list (rows land asynchronously in onOwnedUpdated).
+--- Held by the pacer when no slot is free yet - the timer retries sooner.
+---@return boolean sent
+---@return number? retryAfter
 function Core:beatOwned()
     if not self.sessionOpen or self.paused then
-        return
+        return false
     end
-    self:refreshOwned(true)
+    return self:requestOwned("beat")
 end
 
 --- OWNED_AUCTIONS_UPDATED landed: read + diff + evaluate aggregates.
@@ -423,25 +453,35 @@ end
 
 -- ===== market layer ===========================================================
 
---- Beat: rotate one commodity query.
+--- Beat: rotate one commodity query. Returns false with a retry delay
+--- when a house rule or the pacer holds it (the timer retries sooner).
+---@return boolean sent
+---@return number? retryAfter
 function Core:beatCommodities()
     if not self.sessionOpen or self.paused then
-        return
+        return false
     end
     local now = self.clock:now()
-    if self:marketHeld(now) then
-        return
+    local held, retryAfter = self:marketHeld(now)
+    if held then
+        return false, retryAfter
     end
     local ids = (self:ownedItemSets())
     if #ids == 0 then
-        return
+        return false
+    end
+    local ok, gateAfter = self.pacer:allowed("commodity", now)
+    if not ok then
+        self.pacer:hold("commodity")
+        return false, gateAfter
     end
     self.commodityCursor = (self.commodityCursor % #ids) + 1
     -- Remember WHAT was asked and WHEN: RECEIVED carries no payload on this
     -- fork, so re-verdicting a fresh answer needs the core's own record.
     self.lastCommodityQuery = { itemID = ids[self.commodityCursor], at = now }
-    self:recordSend()
+    self.pacer:record("commodity", now)
     self.marketPort:queryCommodity(ids[self.commodityCursor])
+    return true
 end
 
 --- Beat: item channel per settings. "auto" picks the path PER KEY, every
@@ -450,43 +490,56 @@ end
 --- in game); a COLD key (fresh session, post-reload cache wipe) is seeded by
 --- one summary-row click when the Auctions tab is visible. No session-level
 --- probe gate: held-ness is re-evaluated every beat, so a reload or a cache
---- drop self-heals within one rotation.
+--- drop self-heals within one rotation. Returns false with a retry delay
+--- when held (the timer retries sooner).
+---@return boolean sent
+---@return number? retryAfter
 function Core:beatItems()
     if not self.sessionOpen or self.paused then
-        return
+        return false
     end
     local channel = self.settings.itemChannel
     if channel == "off" or channel == "passive" then
-        return
+        return false
     end
     -- Same budget as the commodity beat: throttle drops and an in-flight
     -- cancel pause it too.
-    if self:marketHeld(self.clock:now()) then
-        return
+    local now = self.clock:now()
+    local held, retryAfter = self:marketHeld(now)
+    if held then
+        return false, retryAfter
     end
     local _, itemKeys = self:ownedItemSets()
     if #itemKeys == 0 then
-        return
+        return false
     end
-    local now = self.clock:now()
+    local ok, gateAfter = self.pacer:allowed("item", now)
+    if not ok then
+        self.pacer:hold("item")
+        return false, gateAfter
+    end
+    self.itemCursor = (self.itemCursor % #itemKeys) + 1
+    local key = itemKeys[self.itemCursor]
     if channel == "auto" then
-        self.itemCursor = (self.itemCursor % #itemKeys) + 1
-        local key = itemKeys[self.itemCursor]
         if self.marketPort.hasItemResults and self.marketPort:hasItemResults(key) then
             self.itemProbe = { state = "ok", at = now, itemID = key.itemID }
-            self:recordSend()
+            self.pacer:record("item", now)
             self.marketPort:refreshItem(key)
+            return true
         elseif self.marketPort.supportsItemClick and self.marketPort:supportsItemClick() then
             self.itemProbe = { state = "seed", at = now, itemID = key.itemID }
-            self:recordSend()
+            self.pacer:record("item", now)
             self.marketPort:clickItemScan(key.itemID)
+            return true
         end
-        return
+        return false
     end
     if channel == "click" and self.marketPort.supportsItemClick and self.marketPort:supportsItemClick() then
-        self.itemCursor = (self.itemCursor % #itemKeys) + 1
-        self.marketPort:clickItemScan(itemKeys[self.itemCursor].itemID)
+        self.pacer:record("item", now)
+        self.marketPort:clickItemScan(key.itemID)
+        return true
     end
+    return false
 end
 
 --- COMMODITY_SEARCH_RESULTS_RECEIVED: a fresh full answer landed. The event
@@ -648,7 +701,7 @@ function Core:onExpiredHint(auctionID)
         return
     end
     self.ownlist:markExpiredHint(auctionID)
-    self:refreshOwned(false)
+    self:requestOwned("hint")
 end
 
 function Core:onCanceledHint()
@@ -664,7 +717,7 @@ function Core:onCanceledHint()
     if self.paused then
         return
     end
-    self:refreshOwned(false)
+    self:requestOwned("push")
 end
 
 --- AUCTION_CANCELED carries no usable auctionID on this fork: attribute the
@@ -691,7 +744,7 @@ function Core:onCommodityPurchased(itemID, quantity)
     local keyString = Types.keyString({ itemID = itemID, itemLevel = 0, itemSuffix = 0, battlePetSpeciesID = 0 })
     self.keyItemIDs[keyString] = itemID
     self:dispatch("sold", keyString, { quantity = quantity }, self:itemLabel(itemID), tostring(quantity))
-    self:refreshOwned(false)
+    self:requestOwned("purchase")
 end
 
 -- ===== cancel port (hardware-driven: see adapters/outbound/ah_cancel.lua) ===
@@ -722,15 +775,20 @@ end
 --- True while the market beats must not send: the post-drop backoff, a
 --- cancel awaiting the house, or the quiet window right after an issue.
 ---@param now number session clock seconds
----@return boolean
+---@return boolean held
+---@return number? retryAfter seconds until the reason lapses (the retry constant when a cancel decides)
 function Core:marketHeld(now)
     if now < self.throttleUntil then
-        return true
+        return true, self.throttleUntil - now
     end
-    if self.lastCancelIssuedAt and (now - self.lastCancelIssuedAt) < CANCEL_PAUSE_SECONDS then
-        return true
+    local sinceIssue = self.lastCancelIssuedAt and (now - self.lastCancelIssuedAt)
+    if sinceIssue and sinceIssue < CANCEL_PAUSE_SECONDS then
+        return true, CANCEL_PAUSE_SECONDS - sinceIssue
     end
-    return self:pendingCancelCount() > 0
+    if self:pendingCancelCount() > 0 then
+        return true, BEAT_RETRY_SECONDS
+    end
+    return false
 end
 
 --- A held click: records the reason and returns the result. The echo goes out
@@ -893,7 +951,7 @@ function Core:cancelUndercut()
             else
                 result.requested = result.requested + 1
                 self.cancelBlocked = nil
-                self:recordSend()
+                self:recordCancelSend()
                 self.lastCancelIssuedAt = now
                 self.dropSeenSinceCancel = false
                 -- Mark at once: the post-hook does the same, but not when the
@@ -959,7 +1017,7 @@ function Core:cancelProbe(auctionID, mode)
     end
     local ok, err = self:issueCancel(port, target, path)
     if ok and path ~= "popup" then
-        self:recordSend()
+        self:recordCancelSend()
         self.lastCancelIssuedAt = self.clock:now()
         self:markCancelRequested(target)
     end
@@ -1014,6 +1072,9 @@ end
 
 function Core:pause()
     self.paused = true
+    -- No beat is pending while paused: a stale wait would make lower
+    -- channels yield to nothing on resume.
+    self.pacer:reset()
 end
 
 --- Unpause. Everything that changed while paused (cancels, reposts, sales)
@@ -1033,15 +1094,18 @@ function Core:resume()
     self.lotPositions = {}
     self.keyHadActive = {}
     self.ownlist = OwnList.new()
-    self:refreshOwned(true)
+    self.pacer:reset()
+    self:requestOwned("resume")
 end
 
---- Immediate full pass: owned refresh + every commodity once + one item beat.
+--- Immediate full pass (/vut scan): owned refresh + every commodity once +
+--- one item beat. An explicit action: it does not wait for the pacer, but
+--- every send spends budget (so the beats behind it wait).
 function Core:scanNow()
-    self:refreshOwned(true)
-    local ids = (self:ownedItemSets())
-    for _, itemID in ipairs(ids) do
-        self:recordSend()
+    self:requestOwned("scan")
+    local now = self.clock:now()
+    for _, itemID in ipairs((self:ownedItemSets())) do
+        self.pacer:record("commodity", now)
         self.marketPort:queryCommodity(itemID)
     end
     self:beatItems()

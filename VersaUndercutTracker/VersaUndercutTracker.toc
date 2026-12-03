@@ -12,6 +12,7 @@ domain/ownlist.lua
 domain/queue.lua
 domain/cancel.lua
 domain/alerts.lua
+domain/pacer.lua
 domain/core.lua
 
 # Ports (contract annotations only)
