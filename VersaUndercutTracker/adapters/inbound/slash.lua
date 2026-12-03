@@ -7,6 +7,7 @@ V.adapters = V.adapters or {}
 
 local Config = V.domain.Config
 local Types = V.domain.Types
+local Alerts = V.domain.Alerts
 
 local Slash = {}
 
@@ -46,6 +47,7 @@ local function help()
     reply("  set <key> <value>            owned|commodity|rotation|lowpct|sound|soundfile|flash|toast|items")
     reply("                                cancelbatch (lots per click) | cancelkey (key; off clears)")
     reply("                                cancelmode direct|popup|auto (how the button reaches the call)")
+    reply("                                slowdown N (max scan slowdown after throttle drops; 1 = off)")
     reply("  cooldown <kind> <seconds>    per-kind alert cooldown")
     reply("  channel <kind> <ch> on|off   ch: chat|sound|flash|toast")
     reply("  test <kind>                  dispatch a test alert through the bus")
@@ -67,12 +69,12 @@ local function status(console)
     if s.cancelMode then
         local extra = ""
         if s.throttle and s.throttle.drops > 0 then
-            extra = (", throttle drops=%d (%d in the last minute, VUT sent %d, last %ss ago), scans slowed x%d"):format(
+            extra = (", throttle drops=%d (%d in the last minute, VUT sent %d, last %ss ago), %s"):format(
                 s.throttle.drops,
                 s.throttle.recent or 0,
                 s.throttle.sent or 0,
                 tostring(s.throttle.age),
-                s.throttle.slowdown or 1
+                Alerts.slowdownText(s.throttle.slowdown, s.throttle.slowdownMax)
             )
         end
         reply(("cancel: mode=%s planned=%d pending=%d%s"):format(s.cancelMode, s.cancel.count, s.cancel.pending, extra))

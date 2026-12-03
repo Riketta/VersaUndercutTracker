@@ -60,6 +60,14 @@ describe("domain alerts", function()
             "[Auction House] throttled VUT - 3 drop(s) in the last minute, scans slowed x4",
             Alerts.text("throttle", "Auction House", { drops = 3, slowdown = 4 })
         )
+        -- the slowdown is a setting: with it off (cap 1) the line says so
+        assert.equals(
+            "[Auction House] throttled VUT - 3 drop(s) in the last minute, slowdown off",
+            Alerts.text("throttle", "Auction House", { drops = 3, slowdown = 1, slowdownMax = 1 })
+        )
+        assert.equals("scans slowed x2", Alerts.slowdownText(2, 8))
+        assert.equals("slowdown off", Alerts.slowdownText(1, 1))
+        assert.equals("slowdown up to x8", Alerts.slowdownText(1, 8))
     end)
 
     it("maps severities", function()

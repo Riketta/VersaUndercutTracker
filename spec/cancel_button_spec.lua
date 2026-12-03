@@ -1,6 +1,7 @@
 require("VersaUndercutTracker.domain.types")
 require("VersaUndercutTracker.domain.config")
 require("VersaUndercutTracker.domain.cancel")
+require("VersaUndercutTracker.domain.alerts")
 local CancelButton = require("VersaUndercutTracker.ui.cancel_button")
 
 local function label(itemID)
@@ -149,8 +150,15 @@ describe("ui cancel button (pure helpers)", function()
         assert.is_nil(CancelButton.throttleLine({ throttle = { drops = 0, age = 0 } }))
         assert.is_nil(CancelButton.throttleLine(nil))
         assert.equals(
-            "Throttle drops: 2 in the last minute (VUT sent 5, last 4s ago) - the house is rate-limiting requests, scans slowed x2",
+            "Throttle drops: 2 in the last minute (VUT sent 5, last 4s ago) - the house is rate-limiting requests (scans slowed x2)",
             CancelButton.throttleLine({ throttle = { drops = 2, recent = 2, sent = 5, age = 4, slowdown = 2 } })
+        )
+        -- the slowdown is a setting: off reads as off
+        assert.equals(
+            "Throttle drops: 2 in the last minute (VUT sent 5, last 4s ago) - the house is rate-limiting requests (slowdown off)",
+            CancelButton.throttleLine({
+                throttle = { drops = 2, recent = 2, sent = 5, age = 4, slowdown = 1, slowdownMax = 1 },
+            })
         )
     end)
 end)

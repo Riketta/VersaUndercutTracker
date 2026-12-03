@@ -33,6 +33,7 @@ Config.SETTABLE = {
     cancelBatch = true,
     cancelKey = true,
     cancelMode = true,
+    slowdownMax = true,
 }
 
 --- How the Cancel button reaches C_AuctionHouse.CancelAuction (hardware-event
@@ -158,11 +159,14 @@ function Config.defaults()
     ---the server accepts several cancels per event
     ---@field cancelKey string|nil key bound to the Cancel button (CLICK command); nil = none
     ---@field cancelMode string direct|popup|auto - how the button reaches the restricted call
+    ---@field slowdownMax number scan slowdown cap: each throttle drop doubles the beats up to
+    ---this factor and 20 s without drops halves it back; 1 = off (a drop then costs
+    ---only the short post-drop window, after which the held beats retry) (1..64)
     -- Cadence budget: the commodity beat costs 60/beat searches per minute
     -- TOTAL (the rotation spends one query per beat whatever the item count);
     -- the wire cap is 100/min SHARED with the Blizzard UI and co-resident
-    -- addons. Default beat 2 = 30/min, leaving headroom; the throttle-drop
-    -- backoff (3s beat skip) is the safety valve when the budget runs out.
+    -- addons. Default beat 2 = 30/min, leaving headroom; the send pacer (80/min
+    -- hard cap) and the 1 s post-drop window are the safety valves.
     return {
         ownedPollSeconds = 3,
         commodityPollSeconds = 2,
@@ -178,6 +182,7 @@ function Config.defaults()
         cancelBatch = 1,
         cancelKey = nil,
         cancelMode = "direct",
+        slowdownMax = 8,
     }
 end
 
@@ -205,6 +210,7 @@ function Config.coerce(untrusted)
     out.cancelBatch = math.floor(clampNum(untrusted.cancelBatch, 1, 10, out.cancelBatch) + 0.5)
     out.cancelKey = keyNameOf(untrusted.cancelKey)
     out.cancelMode = cancelModeOf(untrusted.cancelMode, out.cancelMode)
+    out.slowdownMax = math.floor(clampNum(untrusted.slowdownMax, 1, 64, out.slowdownMax) + 0.5)
     if type(untrusted.cooldownSeconds) == "table" then
         for _, kind in ipairs(Config.KINDS) do
             out.cooldownSeconds[kind] =

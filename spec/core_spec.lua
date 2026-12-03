@@ -753,6 +753,7 @@ describe("domain core", function()
         core:onThrottleDrop()
         core:onThrottleDrop()
         assert.equals(8, core:status().throttle.slowdown)
+        assert.equals(8, core:status().throttle.slowdownMax)
         -- clean window: halves back, 20s at a time (owned beat 3s x factor)
         clock.t = clock.t + 20
         assert.equals(12, core:cadence().owned)
@@ -767,6 +768,38 @@ describe("domain core", function()
         assert.equals(0, core:status().throttle.recent)
         assert.equals(5, core:status().throttle.drops)
         assert.equals("direct", core:status().cancelMode)
+    end)
+
+    it("slowdownMax 1: a drop costs only the post-drop window, the cadences never grow", function()
+        core.settings.slowdownMax = 1
+        core:onAhOpen()
+        owned.records = { ownedRecord(178364562, 60, 0) }
+        core:onOwnedUpdated()
+        clock.t = clock.t + 1
+        core:onThrottleDrop()
+        local s = core:status()
+        assert.equals(1, s.throttle.slowdown)
+        assert.equals(1, s.throttle.slowdownMax)
+        assert.equals(2, core:cadence().commodity)
+        assert.equals(3, core:cadence().owned)
+        assert.equals(
+            "[Auction House] throttled VUT - 1 drop(s) in the last minute, slowdown off",
+            notify.dispatched[1].text
+        )
+        -- the window still holds the beat and says when to retry; then the
+        -- beat goes out at the normal cadence
+        local sent, retryAfter = core:beatCommodities()
+        assert.is_false(sent)
+        assert.equals(1, retryAfter)
+        clock.t = clock.t + 1
+        assert.is_true(core:beatCommodities())
+        -- the cap is live: raising it lets the next drop slow the beats,
+        -- lowering it clamps a slowdown already in effect
+        core.settings.slowdownMax = 8
+        core:onThrottleDrop()
+        assert.equals(2, core:status().throttle.slowdown)
+        core.settings.slowdownMax = 1
+        assert.equals(2, core:cadence().commodity)
     end)
 
     it("one owned channel: events coalesce into the beat, a cancel run starves the push", function()

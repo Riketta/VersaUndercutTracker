@@ -258,15 +258,22 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   priority ordering replaces the per-beat timers.
 - Adaptive pacing: every `AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED` skips
   channel beats and holds cancels for 1 s AND doubles all three beats
-  (`Core:cadence()` = configured x slowdown, cap x8); a clean window of 20 s
-  halves it back. The skip only covers the burst right after a drop - the
-  slowed cadence is the real limiter, and drops land even at low send rates,
-  so a longer window just blocked cancels.
+  (`Core:cadence()` = configured x slowdown) up to `slowdownMax`
+  (`/vut set slowdown N`, 1..64, default 8; 1 = OFF - a drop then costs only
+  the post-drop window, after which the held beats retry at full cadence:
+  rare drops are cheap to wait out and the send pacer already bounds the
+  rate); a clean window of 20 s halves the factor back. The skip only covers
+  the burst right after a drop - the slowed cadence is the real limiter when
+  the feature is on, and drops land even at low send rates, so a longer
+  window just blocked cancels. The cap is read live: lowering it clamps a
+  slowdown already in effect.
   The timer driver self-reschedules and reads the effective cadence before
   every beat, so no restart is needed. Drops are counted in
   `status().throttle` (total, last-minute, VUT's own sends last-minute, age,
-  slowdown) and announced through the bus as the `throttle` kind (chat,
-  30 s cooldown).
+  slowdown, slowdownMax) and announced through the bus as the `throttle`
+  kind (chat, 30 s cooldown). The slowdown clause of the alert, `/vut status`
+  and the button tooltip is `Alerts.slowdownText`: "scans slowed xN" while
+  slowed, "slowdown up to xN" while on but idle, "slowdown off" at cap 1.
 - One owned channel (`Core:requestOwned(source)`): `startup`/`open`/`resume`/
   `scan` are baselines and explicit actions and send at once; the beat asks
   the pacer and reports holds; pushes, expiry hints and purchases coalesce

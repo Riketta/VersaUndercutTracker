@@ -57,12 +57,13 @@ Core.__index = Core
 --- drops land even at low send rates, and a long window blocked cancels for
 --- most of a busy session.
 local THROTTLE_BACKOFF_SECONDS = 1
---- Adaptive pacing: every throttle drop DOUBLES the beat cadences (capped),
---- a clean window halves them back. The fork's effective budget is lower
---- than the documented 100 searches/min once the UI and co-resident addons
---- share it (observed: 23 drops in one idle session), and a dropped message
---- costs more than a slower beat - it is the owned update that would have
---- confirmed a cancel.
+--- Adaptive pacing: every throttle drop DOUBLES the beat cadences up to the
+--- configured cap (settings.slowdownMax, this constant as the fallback; 1 =
+--- off), a clean window halves them back. A dropped message costs more than a
+--- slower beat - it is the owned update that would have confirmed a cancel -
+--- but the cap is the user's call: rare drops are cheap to wait out (the
+--- post-drop window, then the held beats retry) and the send pacer already
+--- bounds VUT's rate.
 local SLOWDOWN_MAX = 8
 local SLOWDOWN_CLEAN_SECONDS = 20
 local THROTTLE_WINDOW_SECONDS = 60
@@ -213,6 +214,13 @@ function Core:onAhClose()
     self.sessionOpen = false
 end
 
+--- The slowdown cap from settings (1 = the feature is off: a drop only costs
+--- the short post-drop window, then the held beats retry at full cadence).
+---@return number
+function Core:slowdownCap()
+    return math.max(1, tonumber(self.settings.slowdownMax) or SLOWDOWN_MAX)
+end
+
 function Core:onThrottleDrop()
     local now = self.clock:now()
     self.throttleUntil = now + THROTTLE_BACKOFF_SECONDS
@@ -226,13 +234,13 @@ function Core:onThrottleDrop()
     if self:pendingCancelCount() > 0 then
         self.dropSeenSinceCancel = true
     end
-    self.slowdown = math.min(SLOWDOWN_MAX, (self.slowdown or 1) * 2)
+    self.slowdown = math.min(self:slowdownCap(), (self.slowdown or 1) * 2)
     -- Operational notice through the bus; the per-kind cooldown keeps a
     -- drop storm to one line.
     self:dispatch(
         "throttle",
         "ah",
-        { drops = self:recentThrottleDrops(now), slowdown = self.slowdown },
+        { drops = self:recentThrottleDrops(now), slowdown = self.slowdown, slowdownMax = self:slowdownCap() },
         "Auction House",
         nil
     )
@@ -259,6 +267,8 @@ end
 ---@return table {owned: number, commodity: number, item: number}
 function Core:cadence()
     local now = self.clock:now()
+    -- a cap lowered live (/vut set) clamps a slowdown already in effect
+    self.slowdown = math.min(self.slowdown or 1, self:slowdownCap())
     if self.lastDropAt and (self.slowdown or 1) > 1 and (now - self.lastDropAt) >= SLOWDOWN_CLEAN_SECONDS then
         self.slowdown = math.max(1, self.slowdown / 2)
         self.lastDropAt = now
@@ -1218,6 +1228,7 @@ function Core:status()
             sent = self:recentSends(now),
             age = self.lastThrottleAt and math.max(0, math.floor(now - self.lastThrottleAt + 0.5)) or nil,
             slowdown = self.slowdown,
+            slowdownMax = self:slowdownCap(),
         },
     }
 end

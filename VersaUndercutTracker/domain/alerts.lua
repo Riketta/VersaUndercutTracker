@@ -69,13 +69,34 @@ function Alerts.text(kind, name, facts)
     elseif kind == "recovered" then
         return ("%s back to first in queue"):format(name)
     elseif kind == "throttle" then
-        return ("%s throttled VUT - %d drop(s) in the last minute, scans slowed x%d"):format(
+        return ("%s throttled VUT - %d drop(s) in the last minute, %s"):format(
             name,
             facts.drops or 0,
-            facts.slowdown or 1
+            Alerts.slowdownText(facts.slowdown, facts.slowdownMax)
         )
     end
     return name
+end
+
+--- The slowdown clause of the throttle lines (alert, /vut status, the button
+--- tooltip): the live factor while the beats are slowed, the cap while the
+--- feature is on but nothing is slowed right now, "off" when the cap is 1.
+---@param factor number|nil current beat multiplier
+---@param cap number|nil configured cap (1 = off)
+---@return string
+function Alerts.slowdownText(factor, cap)
+    local f = tonumber(factor) or 1
+    local c = tonumber(cap)
+    if c == nil then
+        c = f
+    end
+    if c <= 1 then
+        return "slowdown off"
+    end
+    if f > 1 then
+        return ("scans slowed x%d"):format(f)
+    end
+    return ("slowdown up to x%d"):format(c)
 end
 
 ---@class AlertPolicy

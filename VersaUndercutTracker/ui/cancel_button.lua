@@ -17,6 +17,7 @@ V.ui = V.ui or {}
 
 local Types = V.domain.Types
 local Cancel = V.domain.Cancel
+local Alerts = V.domain.Alerts
 
 ---@class CancelButtonAdapter
 ---@field button table|nil the single frame instance (created on first AH open)
@@ -123,11 +124,11 @@ function CancelButton.throttleLine(status)
     if not (throttle and throttle.drops > 0 and throttle.age and throttle.age < 60) then
         return nil
     end
-    return ("Throttle drops: %d in the last minute (VUT sent %d, last %ds ago) - the house is rate-limiting requests, scans slowed x%d"):format(
+    return ("Throttle drops: %d in the last minute (VUT sent %d, last %ds ago) - the house is rate-limiting requests (%s)"):format(
         throttle.recent or 0,
         throttle.sent or 0,
         throttle.age,
-        throttle.slowdown or 1
+        Alerts.slowdownText(throttle.slowdown, throttle.slowdownMax)
     )
 end
 

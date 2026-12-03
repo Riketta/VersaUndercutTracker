@@ -1,6 +1,7 @@
 -- luacheck: globals SlashCmdList SLASH_VUT1
 require("VersaUndercutTracker.domain.types")
 require("VersaUndercutTracker.domain.config")
+require("VersaUndercutTracker.domain.alerts")
 local Slash = require("VersaUndercutTracker.adapters.inbound.slash")
 
 describe("slash adapter (pure parsing)", function()

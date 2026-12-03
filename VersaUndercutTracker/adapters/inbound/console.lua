@@ -79,6 +79,7 @@ local SET_ALIASES = {
     cancelbatch = "cancelBatch",
     cancelkey = "cancelKey",
     cancelmode = "cancelMode",
+    slowdown = "slowdownMax",
 }
 
 -- Known settings are the defaulted field names, not "has a non-nil value":

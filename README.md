@@ -26,7 +26,9 @@ and toast channels.
 - **Adaptive pacing**: the auction house rate-limits messages shared with
   the Blizzard UI and other addons. Every throttle drop skips channel beats
   for 1 s and doubles all poll cadences (cap x8); 20 s without drops halves
-  them back. Drops are announced in chat (`[Auction House] throttled VUT -
+  them back. If rare drops are fine for you, `/vut set slowdown 1` turns the
+  slowing off - a drop then only costs the 1 s window before the scans retry.
+  Drops are announced in chat (`[Auction House] throttled VUT -
   N drop(s) in the last minute, scans slowed xM`; `/vut channel throttle.chat
   off` silences) and shown in `/vut status`.
 - **Send budget**: the house takes roughly 60-80 actions a minute (cancels
@@ -75,6 +77,7 @@ and toast channels.
 /vut set cancelbatch 1           lots canceled per click (1..10)
 /vut set cancelkey CTRL-F1       bind a key to the Cancel button (off clears)
 /vut set cancelmode direct|popup|auto   how the button reaches the cancel call
+/vut set slowdown 8             max scan slowdown after throttle drops (1 = off)
 /vut set sound AUCTION_WINDOW_OPEN   SOUNDKIT symbolic name
 /vut set soundfile Interface\\AddOns\\Mine\\ding.mp3   (or empty)
 /vut set flash 1.5               flash seconds
