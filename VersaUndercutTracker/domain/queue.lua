@@ -12,7 +12,8 @@
 -- separateOwnerItems=false query left behind, e.g. the Sell tab's price
 -- lookup): a grouped row merges same-price listings of several sellers, and
 -- the seller's own listing can ride inside it with foreign co-tenants whose
--- order is unknowable - those count as ties ahead, never as a clean FIRST.
+-- order is unknowable - such a read proves only "not undercut" (FIRST with
+-- grouped = true); only per-listing rows prove a tie.
 
 local V = _G.VUT or {}
 _G.VUT = V
@@ -22,13 +23,12 @@ local Queue = {}
 
 --- Foreign units of a row. Commodity rows carry their own units (the
 --- sanitizer always sets ownUnits). Item rows never do: a listing is one
---- unit, so an own row without a foreign seller is all the seller's, while a
---- merged own row's own share is what the owned lots say (ownAtPrice: unit
---- price -> own lot count) or one listing when the caller cannot tell.
+--- unit, so an own row without a foreign seller is all the seller's, and an
+--- own row with foreign sellers (the grouped shape) holds at least one own
+--- listing - the rest is co-tenants.
 ---@param row MarketRow|ItemRow
----@param ownAtPrice table<number, number>|nil
 ---@return number
-local function foreignPart(row, ownAtPrice)
+local function foreignPart(row)
     local quantity = row.quantity or 0
     if not row.isOwn then
         return quantity
@@ -36,13 +36,7 @@ local function foreignPart(row, ownAtPrice)
     local own = row.ownUnits
     if own == nil then
         local owners = row.ownersCount or 1
-        if owners <= 1 then
-            own = quantity
-        elseif ownAtPrice ~= nil then
-            own = math.max(1, math.min(ownAtPrice[row.unitPrice] or 1, quantity - (owners - 1)))
-        else
-            own = 1
-        end
+        own = (owners <= 1) and quantity or 1
     end
     return math.max(0, quantity - own)
 end
@@ -92,20 +86,24 @@ function Queue.commodity(rows)
 end
 
 --- Item verdict for one owned item key.
---- States: "FIRST" (own listing is the unique cheapest, or sits at the TOP of
---- the cheapest tier in display order with no foreign co-tenants), "TIED"
---- (foreign listings at the cheapest price are ahead of own: rows displayed
---- above it, or co-tenants of the merged row it rides in), "UNDERCUT",
---- "GONE". Items have no server-side match queue - buyers pick a listing - so
---- position uses the DELIVERED row order (the same order the UI displays;
---- buyers practically buy top-down). Counts are LISTINGS: a merged row
---- contributes its whole quantity.
+--- States: "FIRST" (no cheaper listing and nothing proven ahead of own),
+--- "TIED" (foreign listings at the cheapest price are displayed above own),
+--- "UNDERCUT", "GONE". Items have no server-side match queue - buyers pick a
+--- listing - so position uses the DELIVERED row order (the same order the UI
+--- displays; buyers practically buy top-down). Counts are LISTINGS: a merged
+--- row contributes its whole quantity.
+--- Two row shapes exist. Per-listing rows (the Auctions tab's own query)
+--- separate the own listing, so equal-price foreign rows above it are
+--- PROVEN competition. In the grouped shape the own listing rides INSIDE a
+--- row with its same-price competitors: their order is unknowable, so such a
+--- read proves only "not undercut" - it yields FIRST with grouped = true,
+--- and the core never alerts on it nor lets it overturn a per-listing TIE
+--- (observed 2026-12: a lot displayed on top as "You" read as tied).
 ---@param rows ItemRow[] sanitized rows in delivered (display) order
----@param ownAtPrice table<number, number>|nil unit price -> own lot count (this key's owned lots)
 ---@return table verdict {state: string, cheapest?: number, ownMin?: number,
 ---by?: number, cheaperCount?: number, tiedCount?: number, rowsAhead?: number,
----unitsAhead?: number, merged?: boolean}
-function Queue.item(rows, ownAtPrice)
+---unitsAhead?: number, grouped?: boolean}
+function Queue.item(rows)
     if type(rows) ~= "table" or #rows == 0 then
         return { state = "GONE" }
     end
@@ -150,19 +148,18 @@ function Queue.item(rows, ownAtPrice)
             break
         end
     end
-    local tiedCount, rowsAhead, unitsAhead, merged = 0, 0, 0, false
+    local tiedCount, rowsAhead, unitsAhead, grouped = 0, 0, 0, false
     for i, row in ipairs(rows) do
         if row.unitPrice == ownMin then
-            local foreign = foreignPart(row, ownAtPrice)
+            local foreign = foreignPart(row)
             if foreign > 0 then
                 tiedCount = tiedCount + foreign
-                -- Co-tenants of the own row itself count as ahead: their order
-                -- against the seller's listing is unknowable, and a row shared
-                -- with competitors is never a clean first.
-                if i < firstOwnIdx or row.isOwn then
+                if row.isOwn then
+                    -- grouped own row: co-tenants, order unknowable - NOT evidence
+                    grouped = true
+                elseif i < firstOwnIdx then
                     rowsAhead = rowsAhead + foreign
                     unitsAhead = unitsAhead + foreign
-                    merged = merged or row.isOwn
                 end
             end
         end
@@ -175,10 +172,9 @@ function Queue.item(rows, ownAtPrice)
             tiedCount = tiedCount,
             rowsAhead = rowsAhead,
             unitsAhead = unitsAhead,
-            merged = merged,
         }
     end
-    return { state = "FIRST", cheapest = cheapest, ownMin = ownMin }
+    return { state = "FIRST", cheapest = cheapest, ownMin = ownMin, tiedCount = tiedCount, grouped = grouped }
 end
 
 --- Per-lot positions inside one key's rows. Every own row IS one lot: the
@@ -195,13 +191,12 @@ end
 --- best lot is not first has no first lot at all; a FIRST key can still hide
 --- lots that fell behind - exactly the lots the old per-key plan missed.
 --- Grouped item rows are the exception to "every own row is one lot": a
---- merged own row stands for every own lot at its price (co-tenants count as
---- ahead) and its auctionID is only a representative - the core hands the
---- position to each own lot at that price.
+--- merged own row stands for every own lot at its price and its auctionID is
+--- only a representative - the core hands the position to each own lot at
+--- that price. Such a position (grouped = true) proved no order.
 ---@param rows (MarketRow|ItemRow)[]|nil sanitized rows in delivered order (nil/empty = no positions)
----@param ownAtPrice table<number, number>|nil item keys: unit price -> own lot count
----@return table<number, table> auctionID -> {state, unitPrice, by?, unitsAhead?, rowsAhead?, merged?}
-function Queue.lotPositions(rows, ownAtPrice)
+---@return table<number, table> auctionID -> {state, unitPrice, by?, unitsAhead?, rowsAhead?, grouped?}
+function Queue.lotPositions(rows)
     ---@type table<number, table>
     local out = {}
     if type(rows) ~= "table" then
@@ -210,7 +205,7 @@ function Queue.lotPositions(rows, ownAtPrice)
     local foreignMin = nil
     for _, row in ipairs(rows) do
         local price = row.unitPrice
-        if price ~= nil and foreignPart(row, ownAtPrice) > 0 and (foreignMin == nil or price < foreignMin) then
+        if price ~= nil and foreignPart(row) > 0 and (foreignMin == nil or price < foreignMin) then
             foreignMin = price
         end
     end
@@ -228,24 +223,19 @@ function Queue.lotPositions(rows, ownAtPrice)
                 for j = 1, i - 1 do
                     local above = rows[j]
                     if above.unitPrice == price then
-                        local foreign = foreignPart(above, ownAtPrice)
+                        local foreign = foreignPart(above)
                         if foreign > 0 then
                             rowsAhead = rowsAhead + (itemRow and foreign or 1)
                             unitsAhead = unitsAhead + foreign
                         end
                     end
                 end
-                if itemRow then
-                    local inside = foreignPart(row, ownAtPrice)
-                    if inside > 0 then
-                        rowsAhead = rowsAhead + inside
-                        unitsAhead = unitsAhead + inside
-                        pos.merged = true
-                    end
-                end
                 pos.unitsAhead = unitsAhead
                 pos.rowsAhead = rowsAhead
                 pos.state = unitsAhead > 0 and "TIED" or "FIRST"
+                if itemRow then
+                    pos.grouped = foreignPart(row) > 0
+                end
             end
             out[row.auctionID] = pos
         end

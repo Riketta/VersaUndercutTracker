@@ -164,8 +164,9 @@ end
 --- `quantity` therefore counts the same-price LISTINGS merged into the row
 --- (1 in the per-listing shape; several sellers' listings in the grouped
 --- shape the client caches from a separateOwnerItems=false query). A merged
---- own row hides foreign co-tenants; the queue counts them with the own share
---- the core annotates from the owned lots (ownAtPrice).
+--- own row hides foreign co-tenants whose order is unknowable: the queue
+--- proves no tie from it (grouped = true) and the core hands its position to
+--- every own lot at that price.
 ---@class ItemRow
 ---@field auctionID number the row's representative listing id
 ---@field unitPrice number|nil the listing price (= per-unit price)

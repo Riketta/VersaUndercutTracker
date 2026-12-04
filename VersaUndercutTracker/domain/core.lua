@@ -598,24 +598,42 @@ function Core:onItemRows(itemKey)
         return
     end
     local rows = self.marketPort:readItemRows(itemKey)
-    local ownAtPrice = self:ownLotsAtPrice(keyString)
-    self:applyVerdict(keyString, itemKey.itemID, Queue.item(rows, ownAtPrice))
-    self:applyLotPositions(rows, keyString, itemKey.itemID, ownAtPrice)
+    local verdict = Queue.item(rows)
+    -- A grouped read cannot see the order inside its price tier: it never
+    -- overturns what a per-listing read saw at the same price.
+    if self:groupedKeepsTie(keyString, verdict) then
+        return
+    end
+    self:applyVerdict(keyString, itemKey.itemID, verdict)
+    self:applyLotPositions(rows, keyString, itemKey.itemID)
+    self:shareItemPositions(rows, keyString)
 end
 
---- Own lots of one key counted per unit price: the own share of merged item
---- rows (the grouped shape carries no numOwnerItems; ItemSearchResultInfo has
---- no such field).
+--- True when a GROUPED item read (own listing merged into a shared row, order
+--- unknowable) reports FIRST while a per-listing read left a live TIE for this
+--- key at the same price. The low-resolution read proves only "not undercut"
+--- - it must neither flip the verdict (alert spam on every shape change,
+--- observed 2026-12) nor drop the lots from the cancel plan. It stops
+--- applying as soon as the tied lot is gone (cancel/repost) or a per-listing
+--- read speaks again.
 ---@param keyString string
----@return table<number, number> unit price -> own lot count
-function Core:ownLotsAtPrice(keyString)
-    local out = {}
+---@param verdict table Queue.item result
+---@return boolean
+function Core:groupedKeepsTie(keyString, verdict)
+    if verdict.state ~= "FIRST" or verdict.grouped ~= true then
+        return false
+    end
+    local prev = self.verdicts[keyString]
+    if not prev or prev.state ~= "TIED" or prev.ownMin ~= verdict.ownMin then
+        return false
+    end
     for _, lot in ipairs(self.ownlist:activeLots()) do
-        if lot.keyString == keyString and lot.unitPrice ~= nil then
-            out[lot.unitPrice] = (out[lot.unitPrice] or 0) + 1
+        local pos = self.lotPositions[lot.auctionID]
+        if lot.keyString == keyString and pos ~= nil and pos.state == "TIED" then
+            return true
         end
     end
-    return out
+    return false
 end
 
 --- Stores the per-lot market positions of one key, replacing the previous
@@ -625,22 +643,18 @@ end
 ---@param rows table[] sanitized rows in delivered order
 ---@param keyString string market key (bare for commodities, full for items)
 ---@param itemID number
----@param ownAtPrice table<number, number>|nil item keys: unit price -> own lot count
-function Core:applyLotPositions(rows, keyString, itemID, ownAtPrice)
+function Core:applyLotPositions(rows, keyString, itemID)
     local now = self.clock:now()
     for auctionID, pos in pairs(self.lotPositions) do
         if pos.keyString == keyString then
             self.lotPositions[auctionID] = nil
         end
     end
-    for auctionID, pos in pairs(Queue.lotPositions(rows, ownAtPrice)) do
+    for auctionID, pos in pairs(Queue.lotPositions(rows)) do
         pos.at = now
         pos.keyString = keyString
         pos.itemID = itemID
         self.lotPositions[auctionID] = pos
-    end
-    if ownAtPrice ~= nil then
-        self:shareItemPositions(rows, keyString)
     end
 end
 
@@ -705,7 +719,10 @@ function Core:applyVerdict(keyString, itemID, verdict)
     local prev = self.verdicts[keyString]
     verdict.at = now
     self.verdicts[keyString] = verdict
-    if verdict.state == "FIRST" or verdict.state == "GONE" then
+    -- A grouped item FIRST (own sharing its row, order unknowable) proves only
+    -- "not undercut": it ends no degradation cycle and announces no recovery.
+    local proven = verdict.grouped ~= true
+    if (verdict.state == "FIRST" and proven) or verdict.state == "GONE" then
         self.alerts:resetMarket(keyString)
     end
     local label = self:itemLabel(itemID)
@@ -715,7 +732,6 @@ function Core:applyVerdict(keyString, itemID, verdict)
                 unitsAhead = verdict.unitsAhead,
                 rowsAhead = verdict.rowsAhead,
                 ownMin = verdict.ownMin,
-                merged = verdict.merged,
             }, label, nil)
         elseif verdict.state == "UNDERCUT" and (verdict.by or 0) > (prev.by or 0) then
             self:dispatch(
@@ -741,9 +757,8 @@ function Core:applyVerdict(keyString, itemID, verdict)
             unitsAhead = verdict.unitsAhead,
             rowsAhead = verdict.rowsAhead,
             ownMin = verdict.ownMin,
-            merged = verdict.merged,
         }, label, nil)
-    elseif verdict.state == "FIRST" and prev and (prev.state == "UNDERCUT" or prev.state == "TIED") then
+    elseif verdict.state == "FIRST" and proven and prev and (prev.state == "UNDERCUT" or prev.state == "TIED") then
         self:dispatch("recovered", keyString, {}, label, nil)
     end
 end

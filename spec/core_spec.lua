@@ -422,57 +422,117 @@ describe("domain core", function()
         assert.is_true(notify.dispatched[2].text:find("2 listings sell before yours") ~= nil)
     end)
 
-    it("item rows in the grouped shape: listing prices, co-tenants tie, positions reach the lot", function()
+    it("item reads: a grouped shape proves only undercuts, a per-listing shape proves ties", function()
         core:onAhOpen()
         owned.records = {
             ownedRecord(
                 178228136,
                 1,
                 0,
-                { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false, unit = 299800 }
+                { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false, unit = 299600 }
             ),
         }
         core:onOwnedUpdated()
         local key = { itemID = 10123, itemLevel = 57, itemSuffix = 14327, battlePetSpeciesID = 0 }
         local keyString = "i:10123:57:14327:0"
-        -- 2026-12 Shifting Cloak dump: the own 29g 98s lot rides in a 3-seller
-        -- row whose representative id is FOREIGN; 7 listings sit at 29g 99s.
+        -- 2026-12 Shifting Cloak, fresh lot: the Sell tab's price lookup left
+        -- the cache grouped, so VUT's refresh reads the own 29g 96s listing
+        -- inside a 3-seller row with a FOREIGN representative id - order
+        -- unknowable, not evidence of being behind (it alerted "tied").
+        local grouped = {
+            { auctionID = 9002, unitPrice = 299600, quantity = 3, ownersCount = 3, isOwn = true },
+            { auctionID = 9003, unitPrice = 299800, quantity = 3, ownersCount = 3, isOwn = false },
+        }
+        market.itemRowsByItemID = { [10123] = grouped }
+        core:onItemRows(key)
+        assert.equals("FIRST", core.verdicts[keyString].state)
+        assert.is_true(core.verdicts[keyString].grouped)
+        assert.equals(0, #notify.dispatched)
+        assert.equals(0, core:planCancel(false).count)
+        -- the Auctions tab's own query: "You" separate, 2 foreign listings at
+        -- the same price ABOVE own - a proven tie: alert, red, cancelable
         market.itemRowsByItemID = {
             [10123] = {
-                { auctionID = 9001, unitPrice = 299900, quantity = 7, ownersCount = 4, isOwn = false },
-                { auctionID = 9002, unitPrice = 299800, quantity = 3, ownersCount = 3, isOwn = true },
+                { auctionID = 9001, unitPrice = 299600, quantity = 2, ownersCount = 2, isOwn = false },
+                { auctionID = 9002, unitPrice = 299600, quantity = 1, ownersCount = 1, isOwn = true },
+                { auctionID = 9003, unitPrice = 299800, quantity = 3, ownersCount = 3, isOwn = false },
             },
         }
         core:onItemRows(key)
-        local verdict = core.verdicts[keyString]
-        assert.equals("TIED", verdict.state)
-        assert.equals(299800, verdict.ownMin)
-        assert.equals(299800, verdict.cheapest)
-        assert.equals(2, verdict.rowsAhead)
+        assert.equals("TIED", core.verdicts[keyString].state)
         assert.equals(1, #notify.dispatched)
         assert.equals("tied", notify.dispatched[1].kind)
         assert.equals(
-            "[Item10123] tied at market min 29g 98s - 2 listing(s) at your price, order unknown",
+            "[Item10123] tied at market min 29g 96s - 2 listings sell before yours",
             notify.dispatched[1].text
         )
-        -- the lot rides in a row keyed by another id: it still gets the position
         local plan = core:planCancel(false)
         assert.equals(1, plan.count)
-        assert.equals(178228136, plan.lots[1].auctionID)
         assert.equals("TIED", plan.lots[1].state)
-        assert.equals(2, plan.lots[1].rowsAhead)
-        assert.equals(299800, plan.lots[1].unitPrice)
-        -- a cheaper foreign LISTING is a real undercut at listing prices
+        -- the next beat's grouped refresh cannot overturn it: no flip, no new
+        -- alert, and the lot stays in the plan
+        clock.t = clock.t + 5
+        market.itemRowsByItemID = { [10123] = grouped }
+        core:onItemRows(key)
+        assert.equals("TIED", core.verdicts[keyString].state)
+        assert.equals(1, #notify.dispatched)
+        assert.equals(1, core:planCancel(false).count)
+        -- own on top in the per-listing shape is the real recovery
         market.itemRowsByItemID = {
             [10123] = {
-                { auctionID = 9001, unitPrice = 200000, quantity = 1, ownersCount = 1, isOwn = false },
-                { auctionID = 9002, unitPrice = 299800, quantity = 1, ownersCount = 1, isOwn = true },
+                { auctionID = 9002, unitPrice = 299600, quantity = 1, ownersCount = 1, isOwn = true },
+                { auctionID = 9001, unitPrice = 299600, quantity = 2, ownersCount = 2, isOwn = false },
+            },
+        }
+        core:onItemRows(key)
+        assert.equals("FIRST", core.verdicts[keyString].state)
+        assert.equals(2, #notify.dispatched)
+        assert.equals("recovered", notify.dispatched[2].kind)
+        assert.equals(0, core:planCancel(false).count)
+        -- an undercut is proven in either shape, and the position reaches the
+        -- lot although its merged row carries a foreign representative id
+        market.itemRowsByItemID = {
+            [10123] = {
+                { auctionID = 9009, unitPrice = 200000, quantity = 1, ownersCount = 1, isOwn = false },
+                { auctionID = 9008, unitPrice = 299600, quantity = 3, ownersCount = 3, isOwn = true },
             },
         }
         core:onItemRows(key)
         assert.equals("UNDERCUT", core.verdicts[keyString].state)
-        assert.equals(99800, core.verdicts[keyString].by)
-        assert.equals(2, #notify.dispatched)
+        assert.equals(99600, core.verdicts[keyString].by)
+        assert.equals(3, #notify.dispatched)
+        plan = core:planCancel(false)
+        assert.equals(1, plan.count)
+        assert.equals(178228136, plan.lots[1].auctionID)
+        assert.equals(99600, plan.lots[1].by)
+    end)
+
+    it("a kept per-listing tie ends once the tied lot is gone", function()
+        core:onAhOpen()
+        local opts = { itemID = 10123, itemLevel = 57, itemSuffix = 14327, commodity = false, unit = 299600 }
+        owned.records = { ownedRecord(178228136, 1, 0, opts) }
+        core:onOwnedUpdated()
+        local key = { itemID = 10123, itemLevel = 57, itemSuffix = 14327, battlePetSpeciesID = 0 }
+        local keyString = "i:10123:57:14327:0"
+        market.itemRowsByItemID = {
+            [10123] = {
+                { auctionID = 9001, unitPrice = 299600, quantity = 2, ownersCount = 2, isOwn = false },
+                { auctionID = 9002, unitPrice = 299600, quantity = 1, ownersCount = 1, isOwn = true },
+            },
+        }
+        core:onItemRows(key)
+        assert.equals("TIED", core.verdicts[keyString].state)
+        -- cancel/repost at the same price: a new lot id, nothing tied anymore
+        owned.records = { ownedRecord(178228999, 1, 0, opts) }
+        core:onOwnedUpdated()
+        market.itemRowsByItemID = {
+            [10123] = {
+                { auctionID = 9002, unitPrice = 299600, quantity = 3, ownersCount = 3, isOwn = true },
+            },
+        }
+        core:onItemRows(key)
+        assert.equals("FIRST", core.verdicts[keyString].state)
+        assert.equals(0, core:planCancel(false).count)
     end)
 
     it("pause freezes monitoring; resume re-baselines silently", function()

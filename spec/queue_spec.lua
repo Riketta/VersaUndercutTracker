@@ -7,8 +7,9 @@
 --     divided; a row's quantity counts the same-price listings merged into
 --     it - the grouped shape the client caches from separateOwnerItems=false);
 --   * item display order = delivered row order, and buyers buy top-down, so
---     the position inside the cheapest tier is the delivered index; foreign
---     co-tenants of a merged own row count as ahead (order unknowable).
+--     the position inside the cheapest tier is the delivered index; a merged
+--     own row proves no order (FIRST with grouped = true) - only per-listing
+--     rows prove a tie.
 
 local Queue = require("VersaUndercutTracker.domain.queue")
 
@@ -74,7 +75,7 @@ describe("domain queue", function()
         assert.equals(1, tied.tiedCount)
         assert.equals(1, tied.rowsAhead)
         assert.equals(1, tied.unitsAhead)
-        assert.is_false(tied.merged)
+        assert.is_nil(tied.grouped)
         -- merged row ahead: several same-price listings in one row, all sell first
         local stacked = Queue.item({ irow(17700, false, 20), irow(17700, true) })
         assert.equals("TIED", stacked.state)
@@ -87,7 +88,7 @@ describe("domain queue", function()
         assert.equals("GONE", Queue.item({}).state)
     end)
 
-    it("item verdicts: grouped rows price listings, never stacks, and shared rows are never first", function()
+    it("item verdicts: grouped rows price listings, never stacks; shared rows prove no tie", function()
         local function irow(unit, own, qty, owners)
             return {
                 auctionID = unit + (own and 1 or 0),
@@ -101,19 +102,21 @@ describe("domain queue", function()
         -- 3-seller row, a 7-listing 29g 99s row below. The old stack division
         -- read 29.98g/3 and 29.99g/7 and cried UNDERCUT by 5g 70s 90c.
         local cloak = Queue.item({ irow(299800, true, 3, 3), irow(299900, false, 7, 4) })
-        assert.equals("TIED", cloak.state)
+        assert.equals("FIRST", cloak.state)
         assert.equals(299800, cloak.ownMin)
         assert.equals(299800, cloak.cheapest)
         assert.equals(2, cloak.tiedCount)
-        assert.equals(2, cloak.rowsAhead)
-        assert.equals(2, cloak.unitsAhead)
-        assert.is_true(cloak.merged)
-        -- own share known from the owned lots: two own lots + one foreign seller
-        cloak = Queue.item({ irow(299800, true, 3, 2) }, { [299800] = 2 })
-        assert.equals(1, cloak.rowsAhead)
-        assert.equals(1, cloak.tiedCount)
-        -- the seller's own lots alone (one owner) merge too: still first
-        assert.equals("FIRST", Queue.item({ irow(299800, true, 2, 1) }).state)
+        -- ...but the co-tenants' order is unknowable: not a proven first
+        assert.is_true(cloak.grouped)
+        -- the per-listing shape of the same market (the Auctions tab's own
+        -- query: "You" separate, the foreign listings merged below) IS proof
+        local listing = Queue.item({ irow(299800, true, 1, 1), irow(299800, false, 2, 2), irow(299900, false, 7, 4) })
+        assert.equals("FIRST", listing.state)
+        assert.is_false(listing.grouped)
+        -- the seller's own lots alone (one owner) merge too: a proven first
+        local alone = Queue.item({ irow(299800, true, 2, 1) })
+        assert.equals("FIRST", alone.state)
+        assert.is_false(alone.grouped)
         -- cheaper listings count listings, not rows
         local deep = Queue.item({ irow(29000, false, 5), irow(299800, true) })
         assert.equals("UNDERCUT", deep.state)
@@ -203,18 +206,19 @@ describe("domain queue", function()
         assert.equals("TIED", pos[2].state)
         assert.equals(20, pos[2].rowsAhead)
         assert.equals(20, pos[2].unitsAhead)
-        -- grouped own row: its foreign co-tenants count as ahead (order unknowable)
+        -- grouped own row: co-tenants, order unknowable - first, but not proven
         pos = Queue.lotPositions({ irow(9, 17700, true, 3, 3) })
+        assert.equals("FIRST", pos[9].state)
+        assert.equals(0, pos[9].unitsAhead)
+        assert.is_true(pos[9].grouped)
+        -- the per-listing shape of the same market: foreign ties above own
+        pos = Queue.lotPositions({ irow(5, 17700, false, 2, 2), irow(9, 17700, true, 1, 1) })
         assert.equals("TIED", pos[9].state)
         assert.equals(2, pos[9].rowsAhead)
-        assert.equals(2, pos[9].unitsAhead)
-        assert.is_true(pos[9].merged)
-        -- own share from the owned lots: three own lots + one foreign seller
-        pos = Queue.lotPositions({ irow(9, 17700, true, 4, 2) }, { [17700] = 3 })
-        assert.equals("TIED", pos[9].state)
-        assert.equals(1, pos[9].unitsAhead)
-        -- the seller's lots alone: first
-        pos = Queue.lotPositions({ irow(9, 17700, true, 2, 1) })
+        assert.is_false(pos[9].grouped)
+        -- own alone: a proven first
+        pos = Queue.lotPositions({ irow(9, 17700, true, 1, 1) })
         assert.equals("FIRST", pos[9].state)
+        assert.is_false(pos[9].grouped)
     end)
 end)

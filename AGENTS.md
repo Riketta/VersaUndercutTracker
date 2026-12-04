@@ -139,15 +139,24 @@ AuctiMogger's fork evidence on the same build):
     1 in the per-listing shape, several sellers' listings in the GROUPED shape
     (separateOwnerItems=false). The held results VUT refreshes can be in
     either shape - the Sell tab's price lookup creates the cache grouped, the
-    Auctions tab's own query per-listing, and `RefreshItemSearchResults`
-    keeps the shape it finds. In the grouped shape the own listing rides
-    INSIDE a merged row (`containsOwnerItem`, `totalNumberOfOwners` > 1; item
-    rows have no `numOwnerItems`): the core annotates the own share from the
-    owned lots (`Core:ownLotsAtPrice`), foreign co-tenants count as ties
-    AHEAD (their order is unknowable - never FIRST on a shared row; wording
-    "N listing(s) at your price, order unknown"), and the row's auctionID is
-    only a representative, so the position is handed to every own lot at that
-    price (`Core:shareItemPositions`). Before this was pinned VUT divided
+    Auctions tab's own query per-listing - and the script-side
+    `RefreshItemSearchResults` evidently answers GROUPED even after the tab's
+    per-listing query (observed 2026-12: the tab showed the own lot as a
+    separate "You" row on top while VUT's refresh read it merged with the two
+    foreign listings, flipping TIED/FIRST on consecutive beats and alerting
+    "tied ... order unknown" three times; the mechanism is inferred from that
+    flip-flop). In the grouped shape the own listing rides INSIDE a merged row
+    (`containsOwnerItem`, `totalNumberOfOwners` > 1; item rows have no
+    `numOwnerItems`) and the order inside the row is UNKNOWABLE: such a read
+    proves only "not undercut" - `Queue.item` returns FIRST with
+    `grouped = true`, which never alerts, never resets cooldown stamps and
+    never overturns a live per-listing TIE at the same price
+    (`Core:groupedKeepsTie`; it stops applying once the tied lot is gone).
+    Item TIE alerts therefore come only from per-listing reads (the Auctions
+    tab's summary-row click in item view). The row's auctionID is only a
+    representative, so the position is handed to every own lot at that price
+    (`Core:shareItemPositions`) - undercuts cancel from either shape. Before
+    this was pinned VUT divided
     `buyoutAmount` by `quantity`: a 29g 98s lot in a 3-seller row read as
     "yours 9g 99s 33c" against a 7-listing 29g 99s row read as "market 4g 28s
     43c" - a phantom undercut.
@@ -158,10 +167,14 @@ Accept inside one click) executes like the manual Accept; several
 then one click - server throttle unknown; whether a blocked cancel surfaces
 as a pcall error - the core also flags unconfirmed requests after 8 s);
 what trips the limiter at low send rates (drops seen while VUT sent 17/min:
-the shared budget or same-frame bursts - fact 9); whether a grouped item
-row's `auctionID` is the own lot's or a foreign co-tenant's (handled either
-way - fact 10; a `/vp queuei` dump of a multi-seller item row would pin it);
-`COMMODITY_PURCHASED` seller-side payload (the ledger already
+the shared budget or same-frame bursts - fact 9); whether the script-side
+`RefreshItemSearchResults` really regroups after the Auctions tab's per-listing
+query (inferred in fact 10: run `/vp queuei` right after a VUT item beat while
+the tab shows "You" as a separate row); whether a grouped item row's
+`auctionID` is the own lot's or a foreign co-tenant's (handled either way -
+fact 10); `SendSellSearchQuery` from script (the Sell tab's variant, no
+`HasRestrictions` flag in the dump) as a per-listing item channel without
+clicks - never tried; `COMMODITY_PURCHASED` seller-side payload (the ledger already
 covers sales). VERIFIED 2026-11: `RefreshItemSearchResults` from script
 answers for HELD keys only (the held-results cache is wiped on reload; the
 core picks the path per beat).
@@ -327,8 +340,8 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   `Core:cancelUndercut` cancels up to `cancelBatch` (default 1) planned lots
   per hardware event - every active lot whose OWN market position is not
   first (`Queue.lotPositions`: UNDERCUT when a foreign row is cheaper, TIED
-  when foreign units/listings at the same price sit above the lot or share
-  the merged row it rides in (grouped item shape, fact 10); the
+  when foreign units/listings at the same price sit above the lot - per-listing
+  reads only, a grouped item row proves no order, fact 10; the
   seller's own lots never count as competition, so a lot behind a newer own
   lot or priced above a cheaper own lot stays). A key whose best lot is not
   first has no first lot at all; a FIRST key can still hide lots that fell
@@ -383,7 +396,10 @@ bash scripts/ci_local.sh          # stylua --check, tests, TOC, LLS
   recovered, throttle (operational: the house rate-limited VUT and the
   beats slowed - chat only, 30 s cooldown). Market alerts are transition-only plus worsening (a deeper
   undercut or more units/listings ahead of an existing tie re-alerts,
-  cooldown-gated; improvements stay quiet); reaching FIRST (or losing own
-  rows) ends the cycle and clears that key's undercut/tied cooldown stamps,
-  so a fresh tie/undercut after a cancel/repost cycle alerts immediately;
+  cooldown-gated; improvements stay quiet); reaching a PROVEN FIRST (or
+  losing own rows) ends the cycle and clears that key's undercut/tied cooldown
+  stamps, so a fresh tie/undercut after a cancel/repost cycle alerts
+  immediately; a grouped item FIRST (own row shared, order unknowable -
+  fact 10) is stored quietly: no recovered alert, no stamp reset, and it
+  never overturns a live per-listing tie;
   sold alerts dedup closure-vs-ledger by quantity tag.

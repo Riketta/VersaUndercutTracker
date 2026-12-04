@@ -41,14 +41,6 @@ function Alerts.text(kind, name, facts)
         )
     elseif kind == "tied" then
         if facts.rowsAhead ~= nil then
-            if facts.merged then
-                -- grouped item row: the seller's listing shares it with competitors
-                return ("%s tied at market min %s - %d listing(s) at your price, order unknown"):format(
-                    name,
-                    Types.money(facts.ownMin or 0),
-                    facts.rowsAhead
-                )
-            end
             -- item listings: one buyer takes one whole listing
             return ("%s tied at market min %s - %d listings sell before yours"):format(
                 name,
